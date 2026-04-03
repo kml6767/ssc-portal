@@ -10,6 +10,7 @@ const adminRoutes     = require('./routes/admin.routes');
 const errorHandler    = require('./middleware/errorHandler');
 
 const app = express();
+app.set('trust proxy', 1); // Fixes rate-limit error on Render
 
 // ── Middleware ────────────────────────────────────────────────────────────
 
