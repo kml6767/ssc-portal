@@ -1,0 +1,15 @@
+{
+  "name": "starparth-portal",
+  "version": "1.0.0",
+  "description": "STARPARTH Government Portal - Full Stack Application",
+  "scripts": {
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "server": "cd server && npx nodemon server.js",
+    "client": "cd client && npm run dev",
+    "seed": "cd server && node seed/adminSeed.js",
+    "install-all": "npm install && cd client && npm install && cd ../server && npm install"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

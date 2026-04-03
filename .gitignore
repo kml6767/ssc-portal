@@ -1,0 +1,25 @@
+# Dependencies
+node_modules
+**/node_modules
+
+# Environment variables — KABHI GitHub par push mat karo
+server/.env
+client/.env
+client/.env.local
+client/.env.production
+
+# Build output
+client/dist
+
+# Uploaded files — local disk storage (Cloudinary use karenge production me)
+server/uploads/*
+!server/uploads/.gitkeep
+server/uploads/admitcards/*
+!server/uploads/admitcards/.gitkeep
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
