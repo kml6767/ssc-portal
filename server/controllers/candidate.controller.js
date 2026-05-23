@@ -87,7 +87,7 @@ exports.getAdmitCard = async (req, res, next) => {
     const Model = type === 'exam' ? ExamUser : InternshipUser;
     
     // We only need the admit card info here
-    const user = await Model.findById(id).select('admitCardReleased admitCardFile rollNumber allocatedCenter').populate('allocatedCenter');
+    const user = await Model.findById(id).select('admitCardReleased admitCardFile rollNumber allocatedCenter aadhaar').populate('allocatedCenter');
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
     res.json({ success: true, data: user });

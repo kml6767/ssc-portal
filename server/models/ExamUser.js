@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const fs = require('fs');
 const path = require('path');
-const { deleteFromCloudinary } = require('../utils/cloudinary');
 
 const examUserSchema = new mongoose.Schema({
   registrationId: { type: String, unique: true },
@@ -33,7 +32,6 @@ const examUserSchema = new mongoose.Schema({
   examCity2: { type: String },
   examCity3: { type: String },
   examCity: { type: String }, // Keep for legacy/compat
-  pincode: { type: String },
 
   // Academic Details (Step 3)
   board10: { type: String },
@@ -108,22 +106,16 @@ const examUserSchema = new mongoose.Schema({
 
 // ── Middleware Hooks for File Cleanup ──────────────────────────────────────
 
-const deleteFile = async (filePath) => {
+const deleteFile = (filePath) => {
   if (!filePath) return;
-  if (filePath.startsWith('http')) {
-    // Cloudinary URL — determine resource type by folder
-    const resourceType = filePath.includes('/admitcards/') ? 'raw' : 'image';
-    await deleteFromCloudinary(filePath, resourceType);
-  } else {
-    // Legacy local path (/uploads/filename)
-    const absolutePath = path.join(__dirname, '..', filePath);
-    if (fs.existsSync(absolutePath)) {
-      try {
-        fs.unlinkSync(absolutePath);
-        console.log(`Successfully deleted: ${absolutePath}`);
-      } catch (err) {
-        console.error(`Error deleting file: ${absolutePath}`, err);
-      }
+  // Convert relative path (/uploads/filename) to absolute
+  const absolutePath = path.join(__dirname, '..', filePath);
+  if (fs.existsSync(absolutePath)) {
+    try {
+      fs.unlinkSync(absolutePath);
+      console.log(`Successfully deleted: ${absolutePath}`);
+    } catch (err) {
+      console.error(`Error deleting file: ${absolutePath}`, err);
     }
   }
 };
@@ -131,15 +123,17 @@ const deleteFile = async (filePath) => {
 // Hook for findOneAndDelete (often used in controllers)
 examUserSchema.post('findOneAndDelete', async function (doc) {
   if (doc) {
-    const files = [doc.photograph, doc.signature, doc.idProofDoc, doc.cert10th, doc.categoryCert, doc.livePhoto, doc.highestQualificationDoc, doc.admitCardFile];
-    await Promise.all(files.map(file => deleteFile(file)));
+    const files = [doc.photograph, doc.signature, doc.idProofDoc, doc.cert10th, doc.categoryCert, doc.livePhoto, doc.highestQualificationDoc];
+    files.forEach(file => deleteFile(file));
   }
 });
 
 // Hook for direct document.remove()
 examUserSchema.post('remove', async function (doc) {
-  const files = [doc.photograph, doc.signature, doc.idProofDoc, doc.cert10th, doc.categoryCert, doc.livePhoto, doc.highestQualificationDoc, doc.admitCardFile];
-  await Promise.all(files.map(file => deleteFile(file)));
+  const files = [doc.photograph, doc.signature, doc.idProofDoc, doc.cert10th, doc.categoryCert, doc.livePhoto, doc.highestQualificationDoc];
+  files.forEach(file => deleteFile(file));
 });
+
+examUserSchema.index({ status: 1, rollNumber: 1 });
 
 module.exports = mongoose.model('ExamUser', examUserSchema);

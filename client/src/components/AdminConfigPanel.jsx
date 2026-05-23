@@ -1,11 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import toast from 'react-hot-toast';
-import { 
-  getExamConfig, updateExamConfig, getExamCenters, uploadExamCenters, 
+import {
+  getExamConfig, updateExamConfig, getExamCenters, uploadExamCenters, updateExamCenter, deleteExamCenter,
   allocateCenters, reallocateCenters, generateBulkAdmitCards, releaseAdmitCards,
   getCenterCandidates, downloadCenterZip, getCityCount,
   setGlobalEditWindow, getUnallocatedCandidates, downloadUnallocatedExcel,
-  downloadAttendanceSheet
+  downloadAttendanceSheet, uploadCenterAdminsCSV
 } from '../api/adminApi';
 import Spinner from './Spinner';
 
@@ -16,8 +16,11 @@ const AdminConfigPanel = ({ portalType }) => {
 
   // Form states for new/edit shift (exam only)
   const [newShiftName, setNewShiftName] = useState('Shift 1');
+  const [newShiftDate, setNewShiftDate] = useState('');
   const [newReportingTime, setNewReportingTime] = useState('');
+  const [newReportingPeriod, setNewReportingPeriod] = useState('AM');
   const [newExamTime, setNewExamTime] = useState('');
+  const [newExamPeriod, setNewExamPeriod] = useState('AM');
 
   // Center-wise lookup states
   const [lookupCenterCode, setLookupCenterCode] = useState('');
@@ -33,6 +36,14 @@ const AdminConfigPanel = ({ portalType }) => {
 
   const [csvFile, setCsvFile] = useState(null);
 
+  // Copy-shifts-to-day state
+  const [copyFromDate, setCopyFromDate] = useState('');
+  const [copyToDate, setCopyToDate] = useState('');
+
+  // Center Admin CSV upload state
+  const [csvAdminFile, setCsvAdminFile] = useState(null);
+  const [adminCsvLoading, setAdminCsvLoading] = useState(false);
+
   // Allocation result state (exam only)
   // null = no allocation run this session. Set after allocate or page-load check.
   // Shape: { allocatedCount, unallocatedCount, unallocatedCandidates: [] }
@@ -43,6 +54,12 @@ const AdminConfigPanel = ({ portalType }) => {
   const [globalWindowEnd, setGlobalWindowEnd] = useState('');
   const [globalLocked, setGlobalLocked] = useState(false);
   const [globalLoading, setGlobalLoading] = useState(false);
+
+  // Center Edit Modal state
+  const [editingCenter, setEditingCenter] = useState(null);
+  const [editFormData, setEditFormData] = useState({});
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editLoading, setEditLoading] = useState(false);
 
   useEffect(() => {
     const init = async () => {
@@ -92,10 +109,16 @@ const AdminConfigPanel = ({ portalType }) => {
         getExamCenters(portalType)
       ]);
       if (configRes.data.data) {
-        const formattedDate = configRes.data.data.examDate 
-          ? new Date(configRes.data.data.examDate).toISOString().split('T')[0] 
+        const formattedDate = configRes.data.data.examDate
+          ? new Date(configRes.data.data.examDate).toISOString().split('T')[0]
           : '';
-        setConfig({ ...configRes.data.data, examDate: formattedDate });
+
+        const formattedShifts = (configRes.data.data.shifts || []).map(s => ({
+          ...s,
+          date: s.date ? new Date(s.date).toISOString().split('T')[0] : ''
+        }));
+
+        setConfig({ ...configRes.data.data, examDate: formattedDate, shifts: formattedShifts });
       }
       const loadedCenters = centersRes.data.data || [];
       setCenters(loadedCenters);
@@ -122,74 +145,163 @@ const AdminConfigPanel = ({ portalType }) => {
   };
 
   const addShift = () => {
-    if (!newShiftName || !newReportingTime || !newExamTime) {
-      return toast.error('Fill all shift details');
+    if (!newShiftName || !newReportingTime || !newExamTime || !newShiftDate) {
+      return toast.error('Fill all shift details including date');
     }
 
-    // Check if shift already exists (for editing)
-    const existingIndex = config.shifts.findIndex(s => s.shiftName === newShiftName);
-    const newShifts = [...config.shifts];
+    // Helper: parse "HH:MM" (24h) or "HH:MM AM/PM" -> total minutes from midnight
+    const toMinutes = (timeStr) => {
+      if (!timeStr) return 0;
+      const cleaned = timeStr.trim();
+      const ampmMatch = cleaned.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+      if (ampmMatch) {
+        let hours = parseInt(ampmMatch[1], 10);
+        const mins = parseInt(ampmMatch[2], 10);
+        const period = ampmMatch[3].toUpperCase();
+        if (period === 'AM' && hours === 12) hours = 0;
+        if (period === 'PM' && hours !== 12) hours += 12;
+        return hours * 60 + mins;
+      }
+      const simpleMatch = cleaned.match(/(\d{1,2}):(\d{2})/);
+      if (simpleMatch) {
+        return parseInt(simpleMatch[1], 10) * 60 + parseInt(simpleMatch[2], 10);
+      }
+      return 0;
+    };
 
-    if (existingIndex !== -1) {
-      // Edit existing shift
-      newShifts[existingIndex] = { shiftName: newShiftName, reportingTime: newReportingTime, examStartTime: newExamTime };
-      toast.success(`${newShiftName} updated! Remember to click Save Exam Config.`);
-    } else {
-      // Enforce sequential addition (must add Shift 1 before Shift 2)
-      if (newShiftName === 'Shift 2' && !newShifts.some(s => s.shiftName === 'Shift 1')) {
-        return toast.error('You must add Shift 1 before adding Shift 2');
-      }
-      if (newShiftName === 'Shift 3' && (!newShifts.some(s => s.shiftName === 'Shift 1') || !newShifts.some(s => s.shiftName === 'Shift 2'))) {
-        return toast.error('You must add Shift 1 and Shift 2 before adding Shift 3');
-      }
-      // Add new shift
-      newShifts.push({ shiftName: newShiftName, reportingTime: newReportingTime, examStartTime: newExamTime });
-      
-      // Auto-increment the dropdown for the next shift if possible
-      if (newShiftName === 'Shift 1') setNewShiftName('Shift 2');
-      else if (newShiftName === 'Shift 2') setNewShiftName('Shift 3');
+    const shiftNumMap = { 'Shift 1': 1, 'Shift 2': 2, 'Shift 3': 3 };
+    const newShiftNum = shiftNumMap[newShiftName] || 0;
+
+    // ── Validation 1: Max 3 unique days ────────────────────────────────────
+    const existingDates = [...new Set(config.shifts.map(s => s.date))];
+    const isNewDate = !existingDates.includes(newShiftDate);
+    if (isNewDate && existingDates.length >= 3) {
+      return toast.error('Maximum 3 exam days allowed');
     }
 
-    // Sort shifts so they always appear as Shift 1, Shift 2, Shift 3
-    newShifts.sort((a, b) => a.shiftName.localeCompare(b.shiftName));
+    // ── Validation 2: Max 3 shifts per day ─────────────────────────────────
+    const shiftsOnThisDay = config.shifts.filter(s => s.date === newShiftDate);
+    const isEditing = shiftsOnThisDay.some(s => s.shiftName === newShiftName);
+    if (!isEditing && shiftsOnThisDay.length >= 3) {
+      return toast.error('Maximum 3 shifts per day allowed');
+    }
+
+    const reportingMins = toMinutes(newReportingTime);
+    const examMins = toMinutes(newExamTime);
+
+    // Helper: timestamp for a given date + minutes-from-midnight
+    const minutesToTimestamp = (dateStr, mins) => {
+      const base = new Date(dateStr + 'T00:00:00').getTime();
+      return base + (mins || 0) * 60000;
+    };
+
+    // ── Validation 4: Exam Start must be at least 15 min AFTER Reporting ───
+    if (examMins <= reportingMins) {
+      return toast.error('Exam Start time must be AFTER Reporting Time');
+    }
+    if (examMins - reportingMins < 15) {
+      return toast.error('Exam Start must be at least 15 minutes after Reporting Time');
+    }
+
+    // Note: prerequisite/ordering/gap validations removed to allow overlapping shifts on same day
+
+    // Build updated shift object with AM/PM appended to times
+    const reportingTimeWithPeriod = newReportingTime ? `${newReportingTime} ${newReportingPeriod}` : '';
+    const examTimeWithPeriod = newExamTime ? `${newExamTime} ${newExamPeriod}` : '';
     
+    const shiftObj = {
+      shiftName: newShiftName,
+      date: newShiftDate,
+      reportingTime: reportingTimeWithPeriod,
+      examStartTime: examTimeWithPeriod
+    };
+
+    const existingIndex = config.shifts.findIndex(
+      s => s.shiftName === newShiftName && s.date === newShiftDate
+    );
+    const newShifts = [...config.shifts];
+    if (existingIndex !== -1) {
+      newShifts[existingIndex] = shiftObj;
+      toast.success(`${newShiftName} (${newShiftDate}) updated! Remember to click Save Exam Config.`);
+    } else {
+      newShifts.push(shiftObj);
+    }
+
+    // Sort: by date first, then by examStartTime within same day
+    newShifts.sort((a, b) => {
+      if (a.date !== b.date) return a.date.localeCompare(b.date);
+      return toMinutes(a.examStartTime) - toMinutes(b.examStartTime);
+    });
+
     setConfig({ ...config, shifts: newShifts });
-    setNewReportingTime(''); 
+    setNewReportingTime('');
+    setNewReportingPeriod('AM');
     setNewExamTime('');
+    setNewExamPeriod('AM');
+    setNewShiftDate('');
+  };
+
+
+  // ── COPY SHIFTS TO ANOTHER DAY ─────────────────────────────────────────
+  const copyShiftsToDay = () => {
+    if (!copyFromDate || !copyToDate) {
+      return toast.error('Select both source day and target date');
+    }
+    if (copyFromDate === copyToDate) {
+      return toast.error('Source and target date cannot be the same');
+    }
+
+    // Max 3 unique days check
+    const existingDates = [...new Set(config.shifts.map(s => s.date))];
+    if (!existingDates.includes(copyToDate) && existingDates.length >= 3) {
+      return toast.error('Maximum 3 exam days allowed — cannot add another day');
+    }
+    if (existingDates.includes(copyToDate)) {
+      return toast.error('Shifts already exist on that date. Delete them first to overwrite.');
+    }
+
+    // Get all shifts from source day
+    const sourceShifts = config.shifts.filter(s => s.date === copyFromDate);
+    if (sourceShifts.length === 0) {
+      return toast.error('No shifts found on the selected source day');
+    }
+
+    // Clone with new date
+    const cloned = sourceShifts.map(s => ({ ...s, date: copyToDate }));
+    const newShifts = [...config.shifts, ...cloned];
+
+    // Sort: by date then by examStartTime
+    const toMins = (t = '') => {
+      const m = t.match(/(\d{1,2}):(\d{2})/);
+      return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : 0;
+    };
+    newShifts.sort((a, b) => {
+      if (a.date !== b.date) return a.date.localeCompare(b.date);
+      return toMins(a.examStartTime) - toMins(b.examStartTime);
+    });
+
+    setConfig({ ...config, shifts: newShifts });
+    setCopyToDate('');
+    toast.success(`${sourceShifts.length} shift(s) copied to ${new Date(copyToDate + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}! Click Save Exam Config.`);
   };
 
   const editShiftPlaceholder = (shift) => {
     setNewShiftName(shift.shiftName);
+    setNewShiftDate(shift.date || '');
     setNewReportingTime(shift.reportingTime);
     setNewExamTime(shift.examStartTime);
   };
 
   const removeShift = (index) => {
-    const shiftToRemove = config.shifts[index];
-    const totalShifts = config.shifts.length;
-
-    // Strict sequential deletion validation
-    if (totalShifts === 3 && shiftToRemove.shiftName !== 'Shift 3') {
-      return toast.error('Please delete Shift 3 first before deleting other shifts.');
-    }
-    if (totalShifts === 2 && shiftToRemove.shiftName !== 'Shift 2') {
-      return toast.error('Please delete Shift 2 first before deleting Shift 1.');
-    }
-
     const newShifts = [...config.shifts];
     newShifts.splice(index, 1);
     setConfig({ ...config, shifts: newShifts });
-    
-    // Auto-reset dropdown to the highest available next shift
-    if (shiftToRemove.shiftName === 'Shift 3') setNewShiftName('Shift 3');
-    else if (shiftToRemove.shiftName === 'Shift 2') setNewShiftName('Shift 2');
-    else setNewShiftName('Shift 1');
   };
 
   const handleCsvUpload = async (e) => {
     e.preventDefault();
     if (!csvFile) return toast.error('Select a CSV file first');
-    
+
     const formData = new FormData();
     formData.append('csvFile', csvFile);
 
@@ -206,8 +318,30 @@ const AdminConfigPanel = ({ portalType }) => {
     }
   };
 
+  const downloadCsvTemplate = () => {
+    const headers = ['Centre Code', 'Exam Centre Name', 'Full Address', 'Land Mark', 'Pin Code', 'City', 'State', 'Google URL', 'Centre Max Capacity Without Buffer'];
+    const sampleData = [
+      ['CTR-001', 'Exam Center Delhi', '123 Main Street', 'Near Mall', '110001', 'Delhi', 'Delhi', 'https://maps.google.com/...', '500'],
+      ['CTR-002', 'Exam Center Mumbai', '456 Park Avenue', 'Near Station', '400001', 'Mumbai', 'Maharashtra', 'https://maps.google.com/...', '450'],
+      ['CTR-003', 'Exam Center Bangalore', '789 Tech Street', 'Near Airport', '560001', 'Bangalore', 'Karnataka', 'https://maps.google.com/...', '550']
+    ];
+    
+    const csvContent = [
+      headers.join(','),
+      ...sampleData.map(row => row.map(cell => `"${cell}"`).join(','))
+    ].join('\n');
+    
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.setAttribute('href', url);
+    link.setAttribute('download', 'exam_centers_template.csv');
+    link.click();
+    toast.success('CSV template downloaded! Fill in your data and upload.');
+  };
+
   const handleAction = async (actionFn, successMsg) => {
-    if(!window.confirm(`Are you sure you want to execute this action?`)) return;
+    if (!window.confirm(`Are you sure you want to execute this action?`)) return;
     try {
       setLoading(true);
       const res = await actionFn(portalType);
@@ -215,6 +349,72 @@ const AdminConfigPanel = ({ portalType }) => {
       await loadData();
     } catch (err) {
       toast.error(err.response?.data?.message || 'Action failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // ── CENTER ADMIN CSV UPLOAD ───────────────────────────────────────────────
+  const handleCenterAdminCsvUpload = async (e) => {
+    e.preventDefault();
+    if (!csvAdminFile) return toast.error('Please select a CSV file first');
+    const formData = new FormData();
+    formData.append('csvFile', csvAdminFile);
+    try {
+      setAdminCsvLoading(true);
+      const res = await uploadCenterAdminsCSV(formData);
+      toast.success(res.data.message);
+      setCsvAdminFile(null);
+      // Reset file input
+      const fileInput = document.getElementById('centerAdminCsvInput');
+      if (fileInput) fileInput.value = '';
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'CSV upload failed');
+    } finally {
+      setAdminCsvLoading(false);
+    }
+  };
+
+  // ── CENTER EDIT/DELETE HANDLERS ─────────────────────────────────────────
+  const handleEditCenter = (center) => {
+    setEditingCenter(center);
+    setEditFormData({
+      centerName: center.centerName,
+      city: center.city,
+      capacity: center.capacity,
+      address: center.address,
+      landmark: center.landmark || '',
+      pincode: center.pincode || '',
+      state: center.state || '',
+      googleUrl: center.googleUrl || ''
+    });
+    setShowEditModal(true);
+  };
+
+  const handleSaveCenter = async () => {
+    if (!editingCenter) return;
+    try {
+      setEditLoading(true);
+      await updateExamCenter(portalType, editingCenter._id, editFormData);
+      toast.success('Center updated successfully');
+      setShowEditModal(false);
+      await loadData();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update center');
+    } finally {
+      setEditLoading(false);
+    }
+  };
+
+  const handleDeleteCenter = async (centerId, centerName) => {
+    if (!window.confirm(`Delete center "${centerName}"? This cannot be undone.`)) return;
+    try {
+      setLoading(true);
+      await deleteExamCenter(portalType, centerId);
+      toast.success('Center deleted successfully');
+      await loadData();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to delete center');
     } finally {
       setLoading(false);
     }
@@ -241,7 +441,11 @@ const AdminConfigPanel = ({ portalType }) => {
   };
 
   const handleReallocate = async () => {
-    if (!window.confirm('Are you sure? This will RESET ALL existing allocations and roll numbers for every candidate.')) return;
+    const confirmText = window.prompt('WARNING: This will RESET ALL existing allocations and roll numbers for every candidate.\nType "RESET" to confirm:');
+    if (confirmText !== 'RESET') {
+      if (confirmText !== null) toast.error('Reset cancelled: You must type RESET exactly.');
+      return;
+    }
     try {
       setLoading(true);
       const res = await reallocateCenters(portalType);
@@ -281,12 +485,12 @@ const AdminConfigPanel = ({ portalType }) => {
     e.preventDefault();
     try {
       setGlobalLoading(true);
-      await setGlobalEditWindow({
+      await setGlobalEditWindow(portalType, {
         editWindowStart: globalWindowStart ? new Date(globalWindowStart).toISOString() : null,
-        editWindowEnd:   globalWindowEnd   ? new Date(globalWindowEnd).toISOString()   : null,
-        isEditLocked:    globalLocked
+        editWindowEnd: globalWindowEnd ? new Date(globalWindowEnd).toISOString() : null,
+        isEditLocked: globalLocked
       });
-      toast.success('Global edit window applied to all internship students!');
+      toast.success(`Global edit window applied to all ${portalType} students!`);
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to apply global edit window');
     } finally {
@@ -298,7 +502,7 @@ const AdminConfigPanel = ({ portalType }) => {
   const handleLookupCandidates = async (e) => {
     e.preventDefault();
     if (!lookupCenterCode || !lookupShift) return toast.error('Enter Center Code and Select Shift');
-    
+
     try {
       setLookupLoading(true);
       const res = await getCenterCandidates(portalType, lookupCenterCode, lookupShift);
@@ -317,9 +521,9 @@ const AdminConfigPanel = ({ portalType }) => {
     try {
       setLookupLoading(true);
       const toastId = toast.loading('Generating ZIP file... This may take a moment.');
-      
+
       const response = await downloadCenterZip(portalType, lookupCenterCode, lookupShift);
-      
+
       // Create blob link to download
       const blob = new Blob([response.data], { type: 'application/zip' });
       const url = window.URL.createObjectURL(blob);
@@ -337,8 +541,8 @@ const AdminConfigPanel = ({ portalType }) => {
       link.click();
       link.remove();
       window.URL.revokeObjectURL(url);
-      
-    toast.success('ZIP Downloaded Successfully!', { id: toastId });
+
+      toast.success('ZIP Downloaded Successfully!', { id: toastId });
     } catch (err) {
       toast.error('Failed to download ZIP. Make sure candidates exist for this shift.');
     } finally {
@@ -378,13 +582,13 @@ const AdminConfigPanel = ({ portalType }) => {
     return (
       <div className="space-y-8 animate-fadeIn">
 
-        {/* Global Edit Window Section */}
+        {/* Global Edit Window Section (Unified) */}
         <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
           <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-2">
-            🕐 Global Edit Window — All Internship Students
+            🕐 Global Edit Window — All {portalType === 'exam' ? 'Exam' : 'Internship'} Students
           </h2>
           <p className="text-sm text-gray-500 mb-4">
-            Set a global edit window that applies to <strong>all</strong> internship students at once. 
+            Set a global edit window that applies to <strong>all</strong> {portalType === 'exam' ? 'exam' : 'internship'} students at once.
             Individual per-student overrides are still available from each student's detail modal.
           </p>
           <form onSubmit={handleGlobalEditWindow}>
@@ -426,7 +630,7 @@ const AdminConfigPanel = ({ portalType }) => {
                 disabled={globalLoading}
                 className="bg-red-600 text-white px-6 py-2 rounded font-bold hover:bg-red-700 shadow-sm transition-colors disabled:opacity-50"
               >
-                {globalLoading ? <Spinner size="sm" /> : 'Apply to All Students'}
+                {globalLoading ? <Spinner size="sm" /> : `Apply to All ${portalType === 'exam' ? 'Exam' : 'Internship'} Students`}
               </button>
             </div>
           </form>
@@ -461,21 +665,75 @@ const AdminConfigPanel = ({ portalType }) => {
   // ── EXAM CONFIG (unchanged) ────────────────────────────────────────────────
   return (
     <div className="space-y-8 animate-fadeIn">
-      
+
+      {/* Global Edit Window Section (Unified) */}
+      <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
+        <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-2">
+          🕐 Global Edit Window — All {portalType === 'exam' ? 'Exam' : 'Internship'} Students
+        </h2>
+        <p className="text-sm text-gray-500 mb-4">
+          Set a global edit window that applies to <strong>all</strong> {portalType === 'exam' ? 'exam' : 'internship'} students at once.
+          Individual per-student overrides are still available from each student's detail modal.
+        </p>
+        <form onSubmit={handleGlobalEditWindow}>
+          <div className="grid md:grid-cols-2 gap-6 mb-4">
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">Edit Window Start</label>
+              <input
+                type="datetime-local"
+                className="w-full border p-2 rounded focus:ring-2 focus:ring-red-500 outline-none"
+                value={globalWindowStart}
+                onChange={e => setGlobalWindowStart(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">Edit Window End</label>
+              <input
+                type="datetime-local"
+                className="w-full border p-2 rounded focus:ring-2 focus:ring-red-500 outline-none"
+                value={globalWindowEnd}
+                onChange={e => setGlobalWindowEnd(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-3 mb-4">
+            <input
+              type="checkbox"
+              id="globalLocked"
+              checked={globalLocked}
+              onChange={e => setGlobalLocked(e.target.checked)}
+              className="w-4 h-4 accent-red-600"
+            />
+            <label htmlFor="globalLocked" className="text-sm font-semibold text-red-700">
+              Manually Force Lock (overrides date window for all students)
+            </label>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={globalLoading}
+              className="bg-red-600 text-white px-6 py-2 rounded font-bold hover:bg-red-700 shadow-sm transition-colors disabled:opacity-50"
+            >
+              {globalLoading ? <Spinner size="sm" /> : `Apply to All ${portalType === 'exam' ? 'Exam' : 'Internship'} Students`}
+            </button>
+          </div>
+        </form>
+      </section>
+
       {/* City Demand Stats Card */}
       <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
         <div className="flex items-center justify-between border-b pb-4 mb-4">
           <h2 className="text-xl font-bold text-gray-800">🏙️ City-wise Candidate Demand</h2>
-          <button 
-            onClick={loadCityStats} 
+          <button
+            onClick={loadCityStats}
             disabled={cityStatsLoading}
             className="text-sm bg-blue-50 border border-blue-200 text-blue-700 px-3 py-1 rounded hover:bg-blue-100 font-semibold transition-colors disabled:opacity-50"
           >
-            {cityStatsLoading ? <Spinner size="sm"/> : '↻ Refresh'}
+            {cityStatsLoading ? <Spinner size="sm" /> : '↻ Refresh'}
           </button>
         </div>
         {cityStatsLoading ? (
-          <div className="flex justify-center py-6"><Spinner size="lg" color="navy"/></div>
+          <div className="flex justify-center py-6"><Spinner size="lg" color="navy" /></div>
         ) : cityStats.length === 0 ? (
           <p className="text-sm text-gray-500 italic text-center py-4">No city preference data found. Candidates may not have registered yet.</p>
         ) : (
@@ -521,25 +779,15 @@ const AdminConfigPanel = ({ portalType }) => {
       {/* Configuration Section */}
       <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
         <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-4">⚙️ Exam Setup ({portalType.toUpperCase()})</h2>
-        <div className="grid md:grid-cols-2 gap-6">
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-2">Exam Name</label>
-            <input 
-              type="text" 
-              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
-              value={config.examName} 
-              onChange={e => setConfig({...config, examName: e.target.value})}
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-2">Exam Date</label>
-            <input 
-              type="date" 
-              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
-              value={config.examDate} 
-              onChange={e => setConfig({...config, examDate: e.target.value})}
-            />
-          </div>
+        <div>
+          <label className="block text-sm font-semibold text-gray-700 mb-2">Exam Name</label>
+          <input
+            type="text"
+            className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
+            value={config.examName}
+            onChange={e => setConfig({ ...config, examName: e.target.value })}
+          />
+          <p className="text-xs text-gray-400 mt-1">Exam date is set per-shift below.</p>
         </div>
 
         <div className="mt-8">
@@ -549,7 +797,10 @@ const AdminConfigPanel = ({ portalType }) => {
               <div key={i} className="flex justify-between items-center bg-gray-50 p-3 rounded border hover:bg-gray-100 transition-colors">
                 <div className="flex-1 cursor-pointer" onClick={() => editShiftPlaceholder(shift)} title="Click to edit timings">
                   <span className="font-bold text-blue-800">{shift.shiftName}</span>
-                  <span className="text-sm text-gray-600 ml-4">Report: {shift.reportingTime} | Start: {shift.examStartTime}</span>
+                  <span className="text-xs font-semibold text-purple-700 ml-3 bg-purple-50 px-2 py-0.5 rounded">
+                    {shift.date ? new Date(shift.date + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'No date'}
+                  </span>
+                  <span className="text-sm text-gray-600 ml-3">Report: {shift.reportingTime} | Start: {shift.examStartTime}</span>
                   <span className="text-xs text-blue-500 ml-4 italic">(Click to edit)</span>
                 </div>
                 <button onClick={() => removeShift(i)} className="text-red-500 hover:text-red-700 font-bold px-2 py-1 bg-red-50 hover:bg-red-100 rounded" title="Delete Shift">Delete</button>
@@ -557,13 +808,13 @@ const AdminConfigPanel = ({ portalType }) => {
             ))}
             {config.shifts.length === 0 && <p className="text-sm text-gray-500 italic">No shifts added yet.</p>}
           </div>
-          
-          <div className="flex gap-2 items-end bg-blue-50 p-4 rounded border border-blue-100">
-            <div className="flex-1">
+
+          <div className="flex flex-wrap gap-2 items-end bg-blue-50 p-4 rounded border border-blue-100">
+            <div className="flex-1 min-w-[120px]">
               <label className="block text-xs font-bold text-gray-600 mb-1">Shift Name</label>
-              <select 
-                value={newShiftName} 
-                onChange={e=>setNewShiftName(e.target.value)} 
+              <select
+                value={newShiftName}
+                onChange={e => setNewShiftName(e.target.value)}
                 className="w-full border p-2 text-sm rounded bg-white outline-none cursor-pointer"
               >
                 <option value="Shift 1">Shift 1</option>
@@ -571,20 +822,81 @@ const AdminConfigPanel = ({ portalType }) => {
                 <option value="Shift 3">Shift 3</option>
               </select>
             </div>
-            <div className="flex-1">
-              <label className="block text-xs font-bold text-gray-600 mb-1">Reporting Time</label>
-              <input type="time" value={newReportingTime} onChange={e=>setNewReportingTime(e.target.value)} className="w-full border p-2 text-sm rounded" />
+            <div className="flex-1 min-w-[130px]">
+              <label className="block text-xs font-bold text-gray-600 mb-1">Exam Date</label>
+              <input type="date" value={newShiftDate} onChange={e => setNewShiftDate(e.target.value)} className="w-full border p-2 text-sm rounded" />
             </div>
-            <div className="flex-1">
-              <label className="block text-xs font-bold text-gray-600 mb-1">Exam Start</label>
-              <input type="time" value={newExamTime} onChange={e=>setNewExamTime(e.target.value)} className="w-full border p-2 text-sm rounded" />
+            <div className="flex-1 min-w-[160px] flex gap-1 items-end">
+              <div className="flex-1">
+                <label className="block text-xs font-bold text-gray-600 mb-1">Reporting Time</label>
+                <input type="time" value={newReportingTime} onChange={e => setNewReportingTime(e.target.value)} className="w-full border p-2 text-sm rounded" />
+              </div>
+              <select value={newReportingPeriod} onChange={e => setNewReportingPeriod(e.target.value)} className="border p-2 text-sm rounded bg-white outline-none cursor-pointer min-w-[60px]">
+                <option value="AM">AM</option>
+                <option value="PM">PM</option>
+              </select>
+            </div>
+            <div className="flex-1 min-w-[160px] flex gap-1 items-end">
+              <div className="flex-1">
+                <label className="block text-xs font-bold text-gray-600 mb-1">Exam Start</label>
+                <input type="time" value={newExamTime} onChange={e => setNewExamTime(e.target.value)} className="w-full border p-2 text-sm rounded" />
+              </div>
+              <select value={newExamPeriod} onChange={e => setNewExamPeriod(e.target.value)} className="border p-2 text-sm rounded bg-white outline-none cursor-pointer min-w-[60px]">
+                <option value="AM">AM</option>
+                <option value="PM">PM</option>
+              </select>
             </div>
             <button onClick={addShift} className="bg-blue-600 text-white px-4 py-2 rounded text-sm hover:bg-blue-700 font-bold transition-colors">
-              {config.shifts.some(s => s.shiftName === newShiftName) ? 'Update' : 'Add'}
+              {config.shifts.some(s => s.shiftName === newShiftName && s.date === newShiftDate) ? 'Update' : 'Add'}
             </button>
           </div>
         </div>
-        
+
+        {/* ── Copy Shifts to Another Day ─────────────────────────────── */}
+        {config.shifts.length > 0 && (() => {
+          const uniqueDays = [...new Set(config.shifts.map(s => s.date))].sort();
+          return (
+            <div className="mt-6 bg-indigo-50 border border-indigo-200 rounded-lg p-4">
+              <h4 className="text-sm font-bold text-indigo-800 mb-3">📋 Copy Shifts to Another Day</h4>
+              <div className="flex flex-wrap gap-3 items-end">
+                <div className="flex-1 min-w-[160px]">
+                  <label className="block text-xs font-bold text-gray-600 mb-1">Copy From</label>
+                  <select
+                    value={copyFromDate}
+                    onChange={e => setCopyFromDate(e.target.value)}
+                    className="w-full border p-2 text-sm rounded bg-white outline-none cursor-pointer"
+                  >
+                    <option value="">— Select source day —</option>
+                    {uniqueDays.map(d => (
+                      <option key={d} value={d}>
+                        {new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                        {' '}({config.shifts.filter(s => s.date === d).length} shift{config.shifts.filter(s => s.date === d).length > 1 ? 's' : ''})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex-1 min-w-[160px]">
+                  <label className="block text-xs font-bold text-gray-600 mb-1">Copy To (New Date)</label>
+                  <input
+                    type="date"
+                    value={copyToDate}
+                    onChange={e => setCopyToDate(e.target.value)}
+                    className="w-full border p-2 text-sm rounded"
+                  />
+                </div>
+                <button
+                  onClick={copyShiftsToDay}
+                  disabled={!copyFromDate || !copyToDate}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded text-sm font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Copy Shifts
+                </button>
+              </div>
+              <p className="text-xs text-indigo-500 mt-2">Copies all shifts from the selected day to a new date with the same timings.</p>
+            </div>
+          );
+        })()}
+
         <div className="mt-6 flex justify-end">
           <button onClick={saveConfig} className="bg-green-600 text-white px-6 py-2 rounded font-bold hover:bg-green-700 shadow-sm transition-colors">
             {loading ? <Spinner size="sm" /> : 'Save Exam Config'}
@@ -595,37 +907,50 @@ const AdminConfigPanel = ({ portalType }) => {
       {/* Centers Upload Section */}
       <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
         <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-4">🏢 Exam Centers Management</h2>
-        
-        <form onSubmit={handleCsvUpload} className="flex gap-4 items-center mb-6 bg-gray-50 p-4 rounded border">
-          <div className="flex-1">
+
+        <form onSubmit={handleCsvUpload} className="mb-6 bg-gray-50 p-4 rounded border">
+          <div className="mb-4">
             <label className="block text-sm font-semibold text-gray-700 mb-2">Upload Centers CSV</label>
-            <input 
-              type="file" 
-              accept=".csv"
-              onChange={(e) => setCsvFile(e.target.files[0])}
-              className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
-            />
-            <p className="text-xs text-gray-500 mt-1">Columns needed: centerName, centerCode, city, address, capacity</p>
+            <div className="flex gap-4 items-end">
+              <div className="flex-1">
+                <input
+                  type="file"
+                  accept=".csv"
+                  onChange={(e) => setCsvFile(e.target.files[0])}
+                  className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
+                />
+              </div>
+              <button type="button" onClick={downloadCsvTemplate} className="bg-green-600 text-white px-4 py-2 h-10 rounded text-sm hover:bg-green-700 font-bold transition-colors whitespace-nowrap">
+                📥 Download Template
+              </button>
+              <button type="submit" disabled={!csvFile || loading} className="bg-gray-800 text-white px-6 py-2 h-10 rounded text-sm hover:bg-black font-bold disabled:opacity-50 whitespace-nowrap">
+                Upload CSV
+              </button>
+            </div>
+            <p className="text-xs text-gray-600 mt-2 bg-blue-50 p-2 rounded border border-blue-200">
+              <strong>Required Columns:</strong> Centre Code • Exam Centre Name • Full Address • Land Mark • Pin Code • City • State • Google URL • Centre Max Capacity Without Buffer
+            </p>
           </div>
-          <button type="submit" disabled={!csvFile || loading} className="bg-gray-800 text-white px-6 py-2 h-10 rounded text-sm hover:bg-black font-bold disabled:opacity-50 mt-6">
-            Upload CSV
-          </button>
         </form>
 
         <div className="max-h-60 overflow-y-auto border rounded text-sm">
+          <div className="sticky top-0 bg-gray-100 px-3 py-2 font-bold text-gray-700 border-b">
+            📍 {centers.length} Center{centers.length !== 1 ? 's' : ''} Uploaded
+          </div>
           <table className="w-full text-left">
-            <thead className="bg-gray-100 sticky top-0">
+            <thead className="bg-gray-100 sticky top-10">
               <tr>
                 <th className="p-3 font-semibold text-gray-700">Code</th>
                 <th className="p-3 font-semibold text-gray-700">Center Name</th>
                 <th className="p-3 font-semibold text-gray-700">City</th>
                 <th className="p-3 font-semibold text-gray-700">Capacity</th>
                 <th className="p-3 font-semibold text-gray-700">Allocated</th>
+                <th className="p-3 font-semibold text-gray-700 text-center">Actions</th>
               </tr>
             </thead>
             <tbody>
               {centers.length === 0 ? (
-                <tr><td colSpan="5" className="p-4 text-center text-gray-500">No centers found.</td></tr>
+                <tr><td colSpan="6" className="p-4 text-center text-gray-500">No centers found.</td></tr>
               ) : (
                 centers.map(c => (
                   <tr key={c._id} className="border-t hover:bg-gray-50">
@@ -634,6 +959,22 @@ const AdminConfigPanel = ({ portalType }) => {
                     <td className="p-3">{c.city}</td>
                     <td className="p-3">{c.capacity}</td>
                     <td className="p-3 font-bold text-blue-600">{c.allocatedCount || 0}</td>
+                    <td className="p-3 text-center flex justify-center gap-2">
+                      <button
+                        onClick={() => handleEditCenter(c)}
+                        className="text-blue-600 hover:text-blue-800 font-bold text-sm px-2 py-1 bg-blue-50 rounded hover:bg-blue-100 transition-colors"
+                        title="Edit center"
+                      >
+                        ✏️ Edit
+                      </button>
+                      <button
+                        onClick={() => handleDeleteCenter(c._id, c.centerName)}
+                        className="text-red-600 hover:text-red-800 font-bold text-sm px-2 py-1 bg-red-50 rounded hover:bg-red-100 transition-colors"
+                        title="Delete center"
+                      >
+                        🗑️ Delete
+                      </button>
+                    </td>
                   </tr>
                 ))
               )}
@@ -645,20 +986,20 @@ const AdminConfigPanel = ({ portalType }) => {
       {/* Generation & Release Section */}
       <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
         <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-4">🎓 Admit Card Generation & Release</h2>
-        
+
         <div className="grid md:grid-cols-3 gap-6">
           <div className="bg-blue-50 border border-blue-200 p-6 rounded-lg text-center shadow-sm">
             <h3 className="font-bold text-blue-800 mb-2">Step 1: Allocate</h3>
             <p className="text-xs text-gray-600 mb-4 h-12">Assigns a center, shift, and unique roll number to all pending paid/approved candidates.</p>
             <div className="flex flex-col gap-2">
-              <button 
+              <button
                 onClick={handleAllocate}
                 disabled={loading}
                 className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded font-bold transition-all shadow-sm hover:shadow disabled:opacity-50"
               >
                 Allocate Centers
               </button>
-              <button 
+              <button
                 onClick={handleReallocate}
                 disabled={loading}
                 className="w-full bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 py-1.5 text-xs rounded font-bold transition-all shadow-sm hover:shadow disabled:opacity-50"
@@ -672,7 +1013,7 @@ const AdminConfigPanel = ({ portalType }) => {
           <div className="bg-purple-50 border border-purple-200 p-6 rounded-lg text-center shadow-sm">
             <h3 className="font-bold text-purple-800 mb-2">Step 2: Generate</h3>
             <p className="text-xs text-gray-600 mb-4 h-12">Creates the physical PDF files for all allocated candidates.</p>
-            <button 
+            <button
               onClick={() => handleAction(generateBulkAdmitCards, 'PDFs generated')}
               className="w-full bg-purple-600 hover:bg-purple-700 text-white py-2 rounded font-bold transition-all shadow-sm hover:shadow"
             >
@@ -683,7 +1024,7 @@ const AdminConfigPanel = ({ portalType }) => {
           <div className="bg-green-50 border border-green-200 p-6 rounded-lg text-center shadow-sm">
             <h3 className="font-bold text-green-800 mb-2">Step 3: Release</h3>
             <p className="text-xs text-gray-600 mb-4 h-12">Makes the PDF admit cards visible to candidates on their dashboard.</p>
-            <button 
+            <button
               onClick={() => handleAction(releaseAdmitCards, 'Admit cards released')}
               className="w-full bg-green-600 hover:bg-green-700 text-white py-2 rounded font-bold transition-all shadow-sm hover:shadow"
             >
@@ -751,32 +1092,50 @@ const AdminConfigPanel = ({ portalType }) => {
       {allocationResult !== null && (() => {
         // Build per-center-per-shift rows
         const rows = [];
-        let fullyEmpty = 0, fullyFull = 0, partial = 0;
+        let slotEmptyCount = 0, slotFullCount = 0, slotPartialCount = 0;
+
         for (const center of centers) {
           const swc = center.shiftWiseCount || {};
           const shiftsForCenter = config.shifts.length > 0 ? config.shifts : [];
-          const allEmpty = shiftsForCenter.every(s => (swc[s.shiftName] ?? 0) === 0);
-          const allFull  = shiftsForCenter.every(s => (swc[s.shiftName] ?? 0) >= center.capacity);
-          if (allEmpty) fullyEmpty++;
-          else if (allFull) fullyFull++;
-          else partial++;
+
           for (const shift of shiftsForCenter) {
-            const allocated = swc[shift.shiftName] ?? 0;
+            const dateKey = shift.date ? new Date(shift.date).toISOString().split('T')[0] : '';
+            const slotKey = `${dateKey}|${shift.shiftName}`;
+            const allocated = swc[slotKey] ?? 0;
             const remaining = Math.max(0, center.capacity - allocated);
             let status = 'Empty', statusColor = 'bg-gray-100 text-gray-600';
-            if (allocated >= center.capacity) { status = 'Full'; statusColor = 'bg-red-100 text-red-700'; }
-            else if (allocated > 0) { status = 'Partial'; statusColor = 'bg-yellow-100 text-yellow-700'; }
-            rows.push({ center, shiftName: shift.shiftName, allocated, remaining, status, statusColor });
+
+            if (allocated >= center.capacity) {
+              status = 'Full';
+              statusColor = 'bg-red-100 text-red-700';
+              slotFullCount++;
+            } else if (allocated > 0) {
+              status = 'Partial';
+              statusColor = 'bg-yellow-100 text-yellow-700';
+              slotPartialCount++;
+            } else {
+              status = 'Empty';
+              slotEmptyCount++;
+            }
+
+            rows.push({ center, dateKey, shiftName: shift.shiftName, slotKey, allocated, remaining, status, statusColor });
           }
         }
+
+        // Sort rows: by Date -> then Shift -> then Center Code
+        rows.sort((a, b) => {
+          if (a.dateKey !== b.dateKey) return a.dateKey.localeCompare(b.dateKey);
+          if (a.shiftName !== b.shiftName) return a.shiftName.localeCompare(b.shiftName);
+          return a.center.centerCode.localeCompare(b.center.centerCode);
+        });
         return (
           <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
             <div className="border-b pb-4 mb-4">
               <h2 className="text-xl font-bold text-gray-800">📊 Center Occupancy Report</h2>
               <p className="text-sm text-gray-500 mt-1">
-                <span className="inline-block bg-gray-100 text-gray-600 font-semibold px-2 py-0.5 rounded mr-2">{fullyEmpty} Empty</span>
-                <span className="inline-block bg-yellow-100 text-yellow-700 font-semibold px-2 py-0.5 rounded mr-2">{partial} Partial</span>
-                <span className="inline-block bg-red-100 text-red-700 font-semibold px-2 py-0.5 rounded">{fullyFull} Full</span>
+                <span className="inline-block bg-gray-100 text-gray-600 font-semibold px-2 py-0.5 rounded mr-2">{slotEmptyCount} Empty Slots</span>
+                <span className="inline-block bg-yellow-100 text-yellow-700 font-semibold px-2 py-0.5 rounded mr-2">{slotPartialCount} Partial Slots</span>
+                <span className="inline-block bg-red-100 text-red-700 font-semibold px-2 py-0.5 rounded">{slotFullCount} Full Slots</span>
               </p>
             </div>
             {rows.length === 0 ? (
@@ -786,6 +1145,7 @@ const AdminConfigPanel = ({ portalType }) => {
                 <table className="w-full text-left">
                   <thead className="bg-gray-100 sticky top-0">
                     <tr>
+                      <th className="p-3 font-semibold text-gray-700">Date</th>
                       <th className="p-3 font-semibold text-gray-700">Center Code</th>
                       <th className="p-3 font-semibold text-gray-700">Center Name</th>
                       <th className="p-3 font-semibold text-gray-700">City</th>
@@ -798,7 +1158,8 @@ const AdminConfigPanel = ({ portalType }) => {
                   </thead>
                   <tbody>
                     {rows.map((row, idx) => (
-                      <tr key={`${row.center._id}-${row.shiftName}`} className="border-t hover:bg-gray-50">
+                      <tr key={`${row.center._id}-${row.slotKey}`} className="border-t hover:bg-gray-50">
+                        <td className="p-3 text-gray-700 text-xs font-semibold">{row.dateKey ? new Date(row.dateKey + 'T00:00:00').toLocaleDateString('en-IN') : '—'}</td>
                         <td className="p-3 font-mono text-xs">{row.center.centerCode}</td>
                         <td className="p-3">{row.center.centerName}</td>
                         <td className="p-3">{row.center.city}</td>
@@ -821,101 +1182,182 @@ const AdminConfigPanel = ({ portalType }) => {
         );
       })()}
 
-      {/* Center-wise Candidate Output Section */}
+      {/* Center Admin Credentials Section */}
       <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
-        <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-4">📍 Center-wise Candidate List (Excel + Photos ZIP)</h2>
-        
-        <form onSubmit={handleLookupCandidates} className="flex gap-4 items-end mb-6 bg-gray-50 p-4 rounded border">
+        <h2 className="text-xl font-bold text-gray-800 border-b pb-4 mb-4">🔐 Center Admin Credentials Upload</h2>
+
+        <p className="text-sm text-gray-600 mb-4">
+          Upload a CSV file to create or update Center Admin accounts. Each Center Admin will be able to
+          view their center's candidate list, download Excel+Photos ZIP, and download the Attendance Sheet.
+        </p>
+
+        {/* Login Path Info */}
+        <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 mb-5">
+          <p className="text-sm font-semibold text-blue-800 mb-1">📌 Center Admin Login URL</p>
+          <p className="font-mono text-blue-700 text-sm select-all">
+            {window.location.origin}/center-admin
+          </p>
+          <p className="text-xs text-blue-600 mt-1">Share this URL with center admins along with their credentials.</p>
+        </div>
+
+        {/* CSV Format Hint */}
+        <div className="bg-gray-50 border border-gray-200 rounded-lg p-4 mb-5">
+          <p className="text-sm font-semibold text-gray-700 mb-2">📄 Required CSV Format</p>
+          <code className="text-xs bg-white border border-gray-300 rounded px-3 py-2 block font-mono text-gray-800">
+            username,password,centerCode<br />
+            CTR001_ADMIN,Admin@123,CTR001<br />
+            CTR002_ADMIN,Admin@456,CTR002
+          </code>
+          <p className="text-xs text-gray-500 mt-2">
+            ⚠️ Columns must be exactly: <strong>username</strong>, <strong>password</strong>, <strong>centerCode</strong>
+          </p>
+        </div>
+
+        {/* Upload Form */}
+        <form onSubmit={handleCenterAdminCsvUpload} className="flex gap-4 items-center bg-gray-50 p-4 rounded border">
           <div className="flex-1">
-            <label className="block text-sm font-semibold text-gray-700 mb-2">Center Code</label>
-            <input 
-              type="text" 
-              placeholder="e.g. CTR001"
-              value={lookupCenterCode}
-              onChange={e => setLookupCenterCode(e.target.value.toUpperCase())}
-              className="w-full border p-2 text-sm rounded focus:ring-2 focus:ring-blue-500 outline-none"
+            <label className="block text-sm font-semibold text-gray-700 mb-2">Select CSV File</label>
+            <input
+              id="centerAdminCsvInput"
+              type="file"
+              accept=".csv"
+              onChange={(e) => setCsvAdminFile(e.target.files[0])}
+              className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
             />
           </div>
-          <div className="flex-1">
-            <label className="block text-sm font-semibold text-gray-700 mb-2">Shift</label>
-            <select 
-              value={lookupShift}
-              onChange={e => setLookupShift(e.target.value)}
-              className="w-full border p-2 text-sm rounded bg-white focus:ring-2 focus:ring-blue-500 outline-none"
-            >
-              <option value="">-- Select Shift --</option>
-              {config.shifts.map((s, i) => (
-                <option key={i} value={s.shiftName}>{s.shiftName}</option>
-              ))}
-            </select>
-          </div>
-          <button type="submit" disabled={lookupLoading} className="bg-blue-600 text-white px-6 py-2 h-10 rounded text-sm hover:bg-blue-700 font-bold disabled:opacity-50">
-            {lookupLoading ? <Spinner size="sm"/> : 'View / 👁️'}
+          <button
+            type="submit"
+            disabled={!csvAdminFile || adminCsvLoading}
+            className="bg-blue-700 text-white px-6 py-2 h-10 rounded text-sm hover:bg-blue-800 font-bold disabled:opacity-50 mt-6 transition-colors"
+          >
+            {adminCsvLoading ? <Spinner size="sm" /> : 'Upload CSV'}
           </button>
         </form>
 
-        {lookupSearched && (
-          <div className="mt-4">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="font-bold text-gray-700">Candidates Found: {lookupCandidates.length}</h3>
-              {lookupCandidates.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <button 
-                    onClick={handleDownloadZip}
-                    disabled={lookupLoading}
-                    className="bg-gray-800 hover:bg-black text-white px-4 py-2 rounded text-sm font-bold flex items-center gap-2 shadow-sm transition-colors disabled:opacity-50"
-                  >
-                    ↓ Download ZIP (Excel + Photos)
-                  </button>
-                  <button
-                    onClick={handleDownloadAttendanceSheet}
-                    disabled={lookupLoading}
-                    className="bg-blue-700 hover:bg-blue-800 text-white px-4 py-2 rounded text-sm font-bold flex items-center gap-2 shadow-sm transition-colors disabled:opacity-50"
-                  >
-                    📋 Download Attendance Sheet
-                  </button>
-                </div>
-              )}
-            </div>
-            
-            <div className="max-h-80 overflow-y-auto border rounded text-sm">
-              <table className="w-full text-left whitespace-nowrap">
-                <thead className="bg-gray-100 sticky top-0">
-                  <tr>
-                    <th className="p-3 font-semibold text-gray-700">S.No.</th>
-                    <th className="p-3 font-semibold text-gray-700">Hall Ticket No.</th>
-                    <th className="p-3 font-semibold text-gray-700">Reg. No.</th>
-                    <th className="p-3 font-semibold text-gray-700">Student Name</th>
-                    <th className="p-3 font-semibold text-gray-700">Date of Birth</th>
-                    <th className="p-3 font-semibold text-gray-700">Email</th>
-                    <th className="p-3 font-semibold text-gray-700">Gender</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {lookupCandidates.length === 0 ? (
-                    <tr><td colSpan="7" className="p-4 text-center text-gray-500">No candidates found for this Shift &amp; Center.</td></tr>
-                  ) : (
-                    lookupCandidates.map((c, idx) => (
-                      <tr key={c._id} className="border-t hover:bg-gray-50">
-                        <td className="p-3 text-gray-500">{idx + 1}</td>
-                        <td className="p-3 font-mono font-bold text-blue-700">{c.rollNumber || 'N/A'}</td>
-                        <td className="p-3 font-mono text-gray-600">{c.regNo || 'N/A'}</td>
-                        <td className="p-3">{c.name}</td>
-                        <td className="p-3">{c.dob || 'N/A'}</td>
-                        <td className="p-3">{c.email}</td>
-                        <td className="p-3">{c.gender || 'N/A'}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
       </section>
 
     </div>
   );
 };
 
+// ── EDIT CENTER MODAL ───────────────────────────────────────────────────────
+const EditCenterModal = ({ center, formData, onFormChange, onSave, onClose, loading }) => {
+  if (!center) return null;
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-lg shadow-xl max-w-md w-full">
+        <div className="bg-blue-600 text-white p-4 rounded-t-lg">
+          <h3 className="text-lg font-bold">Edit Center: {center.centerCode}</h3>
+        </div>
+
+        <div className="p-6 space-y-4">
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Center Name</label>
+            <input
+              type="text"
+              value={formData.centerName}
+              onChange={(e) => onFormChange('centerName', e.target.value)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">City</label>
+            <input
+              type="text"
+              value={formData.city}
+              onChange={(e) => onFormChange('city', e.target.value)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Capacity</label>
+            <input
+              type="number"
+              min="1"
+              value={formData.capacity}
+              onChange={(e) => onFormChange('capacity', parseInt(e.target.value) || 0)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Address</label>
+            <textarea
+              value={formData.address}
+              onChange={(e) => onFormChange('address', e.target.value)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+              rows="2"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Landmark</label>
+            <input
+              type="text"
+              value={formData.landmark}
+              onChange={(e) => onFormChange('landmark', e.target.value)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">Pincode</label>
+              <input
+                type="text"
+                value={formData.pincode}
+                onChange={(e) => onFormChange('pincode', e.target.value)}
+                className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">State</label>
+              <input
+                type="text"
+                value={formData.state}
+                onChange={(e) => onFormChange('state', e.target.value)}
+                className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Google Maps URL</label>
+            <input
+              type="url"
+              value={formData.googleUrl}
+              onChange={(e) => onFormChange('googleUrl', e.target.value)}
+              className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500 outline-none text-sm"
+              placeholder="https://maps.google.com/..."
+            />
+          </div>
+        </div>
+
+        <div className="bg-gray-50 px-6 py-4 rounded-b-lg flex gap-3 justify-end">
+          <button
+            onClick={onClose}
+            disabled={loading}
+            className="px-4 py-2 border border-gray-300 rounded font-semibold text-gray-700 hover:bg-gray-100 transition-colors disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={onSave}
+            disabled={loading}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded font-semibold transition-colors disabled:opacity-50 flex items-center gap-2"
+          >
+            {loading ? <Spinner size="sm" /> : '✓ Save'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export default AdminConfigPanel;
+
+

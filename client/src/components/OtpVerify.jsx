@@ -147,6 +147,8 @@ const OtpVerify = ({ emailFieldName = 'email', isForgotPassword = false }) => {
 
       {/* Hidden input to pass strict Yup validation if needed, or rely strictly on disabled buttons */}
       <input type="hidden" value={isVerified ? 'true' : ''} {...register('isEmailVerified')} />
+      {/* Hidden input to pass the actual OTP string to parent forms that need it for reset */}
+      <input type="hidden" value={isVerified ? otpInput : ''} {...register('otpToken')} />
     </div>
   );
 };

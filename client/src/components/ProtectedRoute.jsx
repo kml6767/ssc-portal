@@ -6,10 +6,17 @@ const ProtectedRoute = ({ allowedRoles = [] }) => {
   const location = useLocation();
 
   if (!isAuthenticated) {
-    // Internship dashboard path -> redirect to internship login
-    const isInternshipPath = location.pathname.startsWith('/dashboard/internship');
-    const loginPath = isInternshipPath ? '/internship/login' : '/login';
-    return <Navigate to={loginPath} replace />;
+    // Determine correct login page based on the path being accessed
+    if (location.pathname.startsWith('/dashboard/internship')) {
+      return <Navigate to="/internship/login" replace />;
+    }
+    if (location.pathname.startsWith('/center-admin')) {
+      return <Navigate to="/center-admin" replace />;
+    }
+    if (location.pathname.startsWith('/admin')) {
+      return <Navigate to="/admin" replace />;
+    }
+    return <Navigate to="/login" replace />;
   }
 
   // If specific roles are required (e.g., ['admin'])

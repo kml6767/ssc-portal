@@ -62,7 +62,7 @@ const ForgotPasswordFlow = ({ onGoBack }) => {
       return toast.error('Passwords do not match');
     }
     try {
-      await resetPassword({ email: resetEmail, newPassword: data.newPassword });
+      await resetPassword({ email: resetEmail, newPassword: data.newPassword, otp: data.otpToken });
       toast.success('Password updated successfully!');
       onGoBack();
     } catch (err) {

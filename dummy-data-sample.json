@@ -1,0 +1,56 @@
+{
+  "instructions": "Convert this data to Excel format with headers in first row",
+  "sampleData": [
+    {
+      "registrationId": "DUMMY-001",
+      "firstName": "John",
+      "lastName": "Doe",
+      "fatherName": "Mr. John Sr.",
+      "motherName": "Mrs. Jane Doe",
+      "email": "john@example.com",
+      "mobile": "9999999990",
+      "aadhaar": "180292309561",
+      "password": "password123",
+      "status": "fee-paid",
+      "dob": "1998-05-15",
+      "gender": "Male",
+      "examCity1": "Jaipur",
+      "examCity2": "Jodhpur",
+      "examCity3": "Udaipur"
+    },
+    {
+      "registrationId": "DUMMY-002",
+      "firstName": "Jane",
+      "lastName": "Smith",
+      "fatherName": "Mr. Robert Smith",
+      "motherName": "Mrs. Mary Smith",
+      "email": "jane@example.com",
+      "mobile": "9999999991",
+      "aadhaar": "180292309562",
+      "password": "password123",
+      "status": "fee-paid",
+      "dob": "1999-03-20",
+      "gender": "Female",
+      "examCity1": "Delhi",
+      "examCity2": "Noida",
+      "examCity3": "Gurgaon"
+    },
+    {
+      "registrationId": "DUMMY-003",
+      "firstName": "Raj",
+      "lastName": "Kumar",
+      "fatherName": "Mr. Ramesh Kumar",
+      "motherName": "Mrs. Priya Kumar",
+      "email": "raj@example.com",
+      "mobile": "9999999992",
+      "aadhaar": "180292309563",
+      "password": "password123",
+      "status": "fee-paid",
+      "dob": "1997-07-10",
+      "gender": "Male",
+      "examCity1": "Mumbai",
+      "examCity2": "Pune",
+      "examCity3": "Ahmedabad"
+    }
+  ]
+}

@@ -1,48 +1,52 @@
 import React, { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import useAuth from '../hooks/useAuth';
-import { 
-  getAdminStats, 
-  getInternshipApplicants, 
-  getExamApplicants, 
-  updateInternshipStatus, 
+import {
+  getAdminStats,
+  getInternshipApplicants,
+  getExamApplicants,
+  updateInternshipStatus,
   updateExamStatus,
   deleteInternshipApplicant,
   deleteExamApplicant,
   getInternshipDetails,
   getExamDetails,
-  setEditWindow
+  setEditWindow,
+  bulkUpdateStatus
 } from '../api/adminApi';
 import Spinner from '../components/Spinner';
 import AdminConfigPanel from '../components/AdminConfigPanel';
-import { API_BASE_URL } from '../api/config';
-// import DummyDataUpload from '../components/DummyDataUpload'; // Hidden for production
+import DummyDataUpload from '../components/DummyDataUpload';
 
+const API_BASE_URL = 'http://127.0.0.1:5005';
 
 const AdminDashboard = () => {
   const { logout } = useAuth();
   const [activeTab, setActiveTab] = useState('internship'); // 'internship' | 'exam' | 'setup_exam' | 'setup_internship'
-  
+
   // Sidebar dropdown states
   const [isInternshipOpen, setIsInternshipOpen] = useState(true);
   const [isExamOpen, setIsExamOpen] = useState(false);
-  
+
   const [stats, setStats] = useState(null);
   const [applicants, setApplicants] = useState([]);
   const [loading, setLoading] = useState(true);
-  
+
   // Pagination / Search state
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
-  
+
   // Detail Modal State
   const [selectedApplicant, setSelectedApplicant] = useState(null);
   const [showModal, setShowModal] = useState(false);
 
   // Bulk operation tracking
   const [selectedIds, setSelectedIds] = useState([]);
+  const [selectAllPages, setSelectAllPages] = useState(false); // Gmail-style select all across DB
+  const [selectTopN, setSelectTopN] = useState('');            // "Select top N" input value
+  const [bulkTargetStatus, setBulkTargetStatus] = useState(''); // status chosen from dropdown
 
   const loadData = async () => {
     try {
@@ -52,13 +56,13 @@ const AdminDashboard = () => {
 
       const params = { page: 1, limit: 10000, search, status: statusFilter };
       let listRes;
-      
+
       if (activeTab === 'internship') {
         listRes = await getInternshipApplicants(params);
       } else {
         listRes = await getExamApplicants(params);
       }
-      
+
       setApplicants(listRes.data.data);
       setTotalPages(listRes.data.totalPages);
     } catch (err) {
@@ -75,6 +79,9 @@ const AdminDashboard = () => {
 
     if (activeTab.startsWith('setup')) return;
     setSelectedIds([]); // reset selection when context changes
+    setSelectAllPages(false);
+    setSelectTopN('');
+    setBulkTargetStatus('');
     loadData();
   }, [activeTab, page, statusFilter]); // re-fetch when tab, page, or filter changes
 
@@ -101,7 +108,7 @@ const AdminDashboard = () => {
 
   const handleDelete = async (id) => {
     if (!window.confirm('Are you sure you want to delete this applicant? This will also delete all associated files.')) return;
-    
+
     try {
       if (activeTab === 'internship') {
         await deleteInternshipApplicant(id);
@@ -117,25 +124,83 @@ const AdminDashboard = () => {
     }
   };
 
-  const handleBulkAction = async (newStatus) => {
-    if (selectedIds.length === 0) return;
-    if (!window.confirm(`Are you sure you want to mark ${selectedIds.length} applicants as ${newStatus}?`)) return;
+  const handleBulkDelete = async () => {
+    if (!selectAllPages && selectedIds.length === 0) return toast.error('No candidates selected.');
     
+    const displayCount = selectAllPages ? 'ALL matching candidates' : `${selectedIds.length} candidates`;
+    if (!window.confirm(`Delete ${displayCount}? This will also delete all associated files. This cannot be undone.`)) return;
+
     try {
       setLoading(true);
-      const isInternship = activeTab === 'internship';
-      await Promise.all(selectedIds.map(id => 
-        isInternship ? updateInternshipStatus(id, newStatus) : updateExamStatus(id, newStatus)
-      ));
-      toast.success(`Successfully updated ${selectedIds.length} candidates to ${newStatus}`);
+      
+      // Delete each selected candidate
+      if (selectAllPages) {
+        // For "select all", we need to delete all visible applicants
+        await Promise.all(applicants.map(app => 
+          activeTab === 'internship' 
+            ? deleteInternshipApplicant(app._id)
+            : deleteExamApplicant(app._id)
+        ));
+      } else {
+        // Delete individual selected candidates
+        await Promise.all(selectedIds.map(id => 
+          activeTab === 'internship' 
+            ? deleteInternshipApplicant(id)
+            : deleteExamApplicant(id)
+        ));
+      }
+      
+      toast.success(`✅ Deleted ${selectAllPages ? applicants.length : selectedIds.length} candidate(s)`);
       setSelectedIds([]);
+      setSelectAllPages(false);
       loadData();
     } catch (err) {
-      toast.error('Failed to update some candidates');
+      toast.error('Bulk delete failed. Please try again.');
+      loadData();
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleBulkAction = async (overrideStatus = null) => {
+    const targetStatus = typeof overrideStatus === 'string' ? overrideStatus : bulkTargetStatus;
+    const type = activeTab === 'internship' ? 'internship' : 'exam';
+    if (!targetStatus) return toast.error('Please select a target status first.');
+    if (!selectAllPages && selectedIds.length === 0) return toast.error('No candidates selected.');
+
+    const displayCount = selectAllPages ? 'ALL matching candidates' : `${selectedIds.length} candidates`;
+    if (!window.confirm(`Change status of ${displayCount} to "${targetStatus}"?`)) return;
+
+    try {
+      setLoading(true);
+      const payload = selectAllPages
+        ? { status: targetStatus, selectAll: true, statusFilter }
+        : { status: targetStatus, ids: selectedIds };
+
+      const res = await bulkUpdateStatus(type, payload);
+      const { updatedCount, skippedCount } = res.data;
+      toast.success(`✅ ${updatedCount} updated${skippedCount ? ` · ⚠️ ${skippedCount} already in that status` : ''}`);
+
+      setSelectedIds([]);
+      setSelectAllPages(false);
+      setBulkTargetStatus('');
+
+      loadData();
+    } catch (err) {
+      toast.error('Bulk update failed. Please try again.');
       loadData(); // To sync updated vs failed
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSelectTopN = () => {
+    const n = parseInt(selectTopN);
+    if (!n || n <= 0) return toast.error('Enter a valid number');
+    const topN = applicants.slice(0, n).map(a => a._id);
+    setSelectedIds(topN);
+    setSelectAllPages(false);
+    toast.success(`Selected top ${topN.length} candidates`);
   };
 
   const handleViewDetails = async (id) => {
@@ -158,14 +223,14 @@ const AdminDashboard = () => {
 
   const handleSaveEditWindow = async (e) => {
     e.preventDefault();
-    if(!selectedApplicant) return;
+    if (!selectedApplicant) return;
     try {
       setLoading(true);
       const start = e.target.start.value;
       const end = e.target.end.value;
       const locked = e.target.locked.checked;
       const type = activeTab === 'internship' ? 'internship' : 'exam';
-      
+
       const res = await setEditWindow(type, selectedApplicant._id, {
         editWindowStart: start ? new Date(start).toISOString() : null,
         editWindowEnd: end ? new Date(end).toISOString() : null,
@@ -199,7 +264,7 @@ const AdminDashboard = () => {
       return row.join(',');
     });
 
-    const csvContent = "data:text/csv;charset=utf-8," 
+    const csvContent = "data:text/csv;charset=utf-8,"
       + headers.join(',') + '\n'
       + rows.join('\n');
 
@@ -221,7 +286,7 @@ const AdminDashboard = () => {
 
   return (
     <div className="min-h-screen bg-gray-100 flex">
-      
+
       {/* Sidebar */}
       <aside className="w-64 bg-gray-900 text-white flex flex-col hidden md:flex">
         <div className="p-6 border-b border-gray-800">
@@ -229,14 +294,14 @@ const AdminDashboard = () => {
           <p className="text-xs text-gray-400 mt-1">Master Control Panel</p>
         </div>
         <nav className="flex-1 p-4 flex flex-col gap-1 overflow-y-auto">
-          
+
           {/* ── INTERNSHIP SECTION ─────────────────────────────────────────── */}
           <div className="flex flex-col">
-            <button 
+            <button
               onClick={() => {
                 setIsInternshipOpen(!isInternshipOpen);
                 if (!isInternshipOpen) { setActiveTab('internship'); setPage(1); }
-              }} 
+              }}
               className={`text-left px-4 py-3 rounded-lg transition-all font-medium flex justify-between items-center ${activeTab === 'internship' ? 'bg-blue-600 shadow-md' : 'hover:bg-gray-800'}`}
             >
               <div className="flex items-center gap-2">
@@ -248,14 +313,14 @@ const AdminDashboard = () => {
             </button>
             <div className={`overflow-hidden transition-all duration-300 ease-in-out ${isInternshipOpen ? 'max-h-40 mt-1' : 'max-h-0'}`}>
               <div className="ml-4 pl-4 border-l border-gray-700 flex flex-col gap-1 py-1">
-                <button 
+                <button
                   onClick={() => { setActiveTab('internship'); setPage(1); }}
                   className={`text-left px-4 py-2 rounded-md text-sm transition-colors ${activeTab === 'internship' ? 'text-white font-bold bg-gray-800' : 'text-gray-400 hover:text-white hover:bg-gray-800'}`}
                 >
                   View All Apps
                 </button>
-                <button 
-                  onClick={() => setActiveTab('setup_internship')} 
+                <button
+                  onClick={() => setActiveTab('setup_internship')}
                   className={`text-left px-4 py-2 rounded-md transition-colors font-medium text-sm ${activeTab === 'setup_internship' ? 'bg-gray-800 text-purple-400 font-bold' : 'text-purple-200/60 hover:text-purple-200 hover:bg-gray-800'}`}
                 >
                   ⚙️ Setup Internship
@@ -266,11 +331,11 @@ const AdminDashboard = () => {
 
           {/* ── EXAM SECTION ───────────────────────────────────────────────── */}
           <div className="flex flex-col mt-2">
-            <button 
+            <button
               onClick={() => {
                 setIsExamOpen(!isExamOpen);
                 if (!isExamOpen) { setActiveTab('exam'); setPage(1); }
-              }} 
+              }}
               className={`text-left px-4 py-3 rounded-lg transition-all font-medium flex justify-between items-center ${activeTab === 'exam' ? 'bg-blue-600 shadow-md' : 'hover:bg-gray-800'}`}
             >
               <div className="flex items-center gap-2">
@@ -282,14 +347,14 @@ const AdminDashboard = () => {
             </button>
             <div className={`overflow-hidden transition-all duration-300 ease-in-out ${isExamOpen ? 'max-h-40 mt-1' : 'max-h-0'}`}>
               <div className="ml-4 pl-4 border-l border-gray-700 flex flex-col gap-1 py-1">
-                <button 
+                <button
                   onClick={() => { setActiveTab('exam'); setPage(1); }}
                   className={`text-left px-4 py-2 rounded-md text-sm transition-colors ${activeTab === 'exam' ? 'text-white font-bold bg-gray-800' : 'text-gray-400 hover:text-white hover:bg-gray-800'}`}
                 >
                   View All Apps
                 </button>
-                <button 
-                  onClick={() => setActiveTab('setup_exam')} 
+                <button
+                  onClick={() => setActiveTab('setup_exam')}
                   className={`text-left px-4 py-2 rounded-md transition-colors font-medium text-sm ${activeTab === 'setup_exam' ? 'bg-gray-800 text-purple-400 font-bold' : 'text-purple-200/60 hover:text-purple-200 hover:bg-gray-800'}`}
                 >
                   ⚙️ Setup Exam
@@ -297,17 +362,15 @@ const AdminDashboard = () => {
               </div>
             </div>
           </div>
-          
+
           <div className="border-t border-gray-800 my-4"></div>
-          
-          {/* ⚠️ Dummy Upload tab hidden for production — uncomment to re-enable
-          <button 
-            onClick={() => setActiveTab('dummy_upload')} 
+
+          <button
+            onClick={() => setActiveTab('dummy_upload')}
             className={`text-left px-4 py-3 rounded-lg transition-colors font-medium text-sm ${activeTab === 'dummy_upload' ? 'bg-orange-800 text-orange-200' : 'text-orange-200/70 hover:bg-gray-800 hover:text-orange-200'}`}
           >
             ⚠️ Upload Dummy Data (Test)
           </button>
-          */}
         </nav>
         <div className="p-4 border-t border-gray-800">
           <button onClick={logout} className="w-full py-2 bg-red-600 hover:bg-red-700 rounded font-bold transition-colors">
@@ -318,15 +381,15 @@ const AdminDashboard = () => {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col overflow-hidden">
-        
+
         {/* Topbar (Mobile Nav + Search) */}
         <header className="bg-white shadow-sm px-8 py-4 flex justify-between items-center">
           <h1 className="text-2xl font-bold text-gray-800">Dashboard Overview</h1>
-          
+
           <form onSubmit={handleSearch} className="flex gap-2">
-            <input 
-              type="text" 
-              placeholder="Search Reg ID, Email, Name" 
+            <input
+              type="text"
+              placeholder="Search Reg ID, Email, Name"
               className="border p-2 rounded w-64 text-sm focus:ring-2 focus:ring-blue-500 outline-none bg-gray-50"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -337,9 +400,10 @@ const AdminDashboard = () => {
 
         {/* Scrollable Content */}
         <div className="p-8 overflow-y-auto flex-1">
-          
-          {/* dummy_upload tab hidden for production */}
-          {activeTab.startsWith('setup_') ? (
+
+          {activeTab === 'dummy_upload' ? (
+            <DummyDataUpload />
+          ) : activeTab.startsWith('setup_') ? (
             <AdminConfigPanel portalType={activeTab.split('_')[1]} />
           ) : (
             <>
@@ -362,176 +426,273 @@ const AdminDashboard = () => {
                 )}
               </div>
 
-          {/* Table Area */}
-          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-            <div className="px-6 py-4 border-b flex justify-between items-center bg-gray-50 flex-wrap gap-4">
-              <h2 className="text-lg font-bold text-gray-800">
-                {activeTab === 'internship' ? 'Internship Applications' : 'Examination Applications'}
-              </h2>
-              <div className="flex items-center gap-3">
-                {selectedIds.length > 0 && (
-                  <div className="flex gap-2 mr-2 border-r border-gray-300 pr-5">
-                    <button 
-                      onClick={() => handleBulkAction(activeTab === 'internship' ? 'approved' : 'fee-paid')}
-                      className="bg-green-100 hover:bg-green-200 text-green-800 px-3 py-2 rounded text-sm font-bold shadow-sm transition-colors flex items-center gap-1"
-                    >
-                      <span>Approve ({selectedIds.length})</span>
-                    </button>
-                    <button 
-                      onClick={() => handleBulkAction('rejected')}
-                      className="bg-red-100 hover:bg-red-200 text-red-800 px-3 py-2 rounded text-sm font-bold shadow-sm transition-colors flex items-center gap-1"
-                    >
-                      <span>Reject ({selectedIds.length})</span>
-                    </button>
-                  </div>
-                )}
-                <button 
-                  onClick={exportToCSV}
-                  className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded text-sm font-bold shadow-sm transition-colors"
-                >
-                  Export CSV
-                </button>
-                <select 
-                  className="border p-2 rounded text-sm outline-none"
-                  value={statusFilter}
-                  onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
-                >
-                  <option value="">All Statuses</option>
-                  <option value={activeTab === 'internship' ? 'pending' : 'fee-pending'}>Pending</option>
-                  <option value={activeTab === 'internship' ? 'approved' : 'fee-paid'}>Approved/Paid</option>
-                  <option value="rejected">Rejected</option>
-                </select>
-              </div>
-            </div>
+              {/* Table Area */}
+              <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+                <div className="px-6 py-4 border-b flex justify-between items-center bg-gray-50 flex-wrap gap-4">
+                  <h2 className="text-lg font-bold text-gray-800">
+                    {activeTab === 'internship' ? 'Internship Applications' : 'Examination Applications'}
+                  </h2>
+                  <div className="flex items-center gap-3">
+                    {(selectedIds.length > 0 || selectAllPages) && (
+                      <div className="flex items-center gap-2 mr-2 border-r border-gray-300 pr-4">
+                        <span className="text-sm text-gray-600 font-medium whitespace-nowrap hidden lg:inline-block">
+                          {selectAllPages ? 'ALL matching' : selectedIds.length} selected
+                        </span>
 
-            <div className="overflow-x-auto">
-              {loading ? (
-                <div className="p-12 flex justify-center"><Spinner size="lg" color="navy" /></div>
-              ) : applicants.length === 0 ? (
-                <div className="p-12 text-center text-gray-500">No applicants found matching your criteria.</div>
-              ) : (
-                  <table className="w-full text-left border-collapse min-w-[1300px]">
-                    <thead>
-                      <tr className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-500 font-semibold tracking-wider">
-                        <th className="p-4 w-10">
-                          <input 
-                            type="checkbox" 
-                            className="w-4 h-4 text-blue-600 rounded cursor-pointer"
-                            checked={applicants.length > 0 && selectedIds.length === applicants.length}
-                            onChange={(e) => {
-                              if(e.target.checked) setSelectedIds(applicants.map(app => app._id));
-                              else setSelectedIds([]);
-                            }}
-                          />
-                        </th>
-                        {activeTab !== 'internship' && <th className="p-4 whitespace-nowrap">Reg ID</th>}
-                        <th className="p-4 whitespace-nowrap">Candidate Name</th>
-                        <th className="p-4 whitespace-nowrap">Mobile</th>
-                        <th className="p-4 whitespace-nowrap">Email</th>
-                        {activeTab === 'internship' && <th className="p-4 whitespace-nowrap">Technology</th>}
-                        {activeTab !== 'internship' && (
-                          <>
-                            <th className="p-4 whitespace-nowrap">Pref City 1</th>
-                            <th className="p-4 whitespace-nowrap">Pref City 2</th>
-                            <th className="p-4 whitespace-nowrap">Pref City 3</th>
-                          </>
-                        )}
-                        <th className="p-4 whitespace-nowrap">Date</th>
-                        {/* Sticky Columns headers */}
-                        <th className="p-4 sticky right-[140px] bg-gray-50 z-20 w-[120px] border-l border-gray-200 drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">Status</th>
-                        <th className="p-4 text-center sticky right-0 bg-gray-50 z-20 w-[140px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">Actions</th>
-                      </tr>
-                    </thead>
-                  <tbody className="text-sm">
-                    {applicants.map(app => (
-                      <tr key={app._id} className="border-b border-gray-100 group transition-colors hover:bg-blue-50">
-                        <td className="p-4">
-                          <input 
-                            type="checkbox" 
-                            className="w-4 h-4 text-blue-600 rounded cursor-pointer"
-                            checked={selectedIds.includes(app._id)}
-                            onChange={(e) => {
-                              if(e.target.checked) setSelectedIds([...selectedIds, app._id]);
-                              else setSelectedIds(selectedIds.filter(id => id !== app._id));
-                            }}
-                          />
-                        </td>
-                        {activeTab !== 'internship' && (
-                          <td className="p-4 font-mono font-bold text-blue-800">
-                            {app.registrationId}
-                          </td>
-                        )}
-                        <td className="p-4 font-medium">{app.firstName} {app.lastName}</td>
-                        <td className="p-4 text-gray-800">{app.mobile}</td>
-                        <td className="p-4 text-gray-500">{app.email}</td>
-                        {activeTab === 'internship' && (
-                          <td className="p-4 text-gray-700 text-sm whitespace-nowrap">{app.technology || '—'}</td>
-                        )}
-                        {activeTab !== 'internship' && (
-                          <>
-                            <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity1 || '—'}</td>
-                            <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity2 || '—'}</td>
-                            <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity3 || '—'}</td>
-                          </>
-                        )}
-                        <td className="p-4 text-gray-600 whitespace-nowrap">{new Date(app.createdAt).toLocaleDateString()}</td>
-                        
-                        {/* Sticky Cells - ensure background hides scrolled content */}
-                        <td className="p-4 sticky right-[140px] bg-white group-hover:bg-blue-50 z-10 border-l border-gray-100 transition-colors w-[120px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">
-                          <span className={`px-2 py-1 text-[10px] sm:text-xs font-bold uppercase rounded block text-center ${
-                            app.status === 'approved' || app.status === 'fee-paid' ? 'bg-green-100 text-green-800' :
-                            app.status === 'rejected' ? 'bg-red-100 text-red-800' :
-                            'bg-yellow-100 text-yellow-800'
-                          }`}>
-                            {app.status}
-                          </span>
-                        </td>
-                        <td className="p-4 text-center sticky right-0 bg-white group-hover:bg-blue-50 z-10 transition-colors w-[140px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">
-                          <div className="flex justify-center gap-2">
-                            <button 
-                              onClick={() => handleViewDetails(app._id)}
-                              className="bg-blue-100 text-blue-700 hover:bg-blue-200 p-2 rounded transition-colors"
-                              title="View Details"
-                            >
-                              👁️
-                            </button>
-                            
-                            {(app.status === 'pending' || app.status === 'fee-pending') && (
+                        <button
+                          onClick={() => handleBulkAction(activeTab === 'internship' ? 'approved' : 'fee-paid')}
+                          className="bg-green-100 hover:bg-green-200 text-green-800 px-3 py-1.5 rounded text-sm font-bold shadow-sm transition-colors flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <span>Approve ✓</span>
+                        </button>
+                        <button
+                          onClick={() => handleBulkAction('rejected')}
+                          className="bg-red-100 hover:bg-red-200 text-red-800 px-3 py-1.5 rounded text-sm font-bold shadow-sm transition-colors flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <span>Reject ✗</span>
+                        </button>
+
+                        <button
+                          onClick={handleBulkDelete}
+                          className="bg-gray-100 hover:bg-red-600 hover:text-white text-gray-800 px-3 py-1.5 rounded text-sm font-bold shadow-sm transition-colors flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <span>🗑️ Delete</span>
+                        </button>
+
+                        <div className="w-px h-6 bg-gray-300 mx-1"></div>
+
+                        <select
+                          value={bulkTargetStatus}
+                          onChange={e => setBulkTargetStatus(e.target.value)}
+                          className="border border-gray-300 rounded px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="">Change status to...</option>
+                          {activeTab === 'internship' ? (
+                            <>
+                              <option value="approved">Approved</option>
+                              <option value="rejected">Rejected</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value="registered">Registered</option>
+                              <option value="fee-pending">Fee Pending</option>
+                              <option value="fee-paid">Fee Paid</option>
+                              <option value="rejected">Rejected</option>
+                            </>
+                          )}
+                        </select>
+
+                        <button
+                          onClick={() => handleBulkAction()}
+                          disabled={!bulkTargetStatus}
+                          className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded text-sm font-bold transition-colors"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 mr-2 border-r border-gray-300 pr-4">
+                      <input
+                        type="number"
+                        placeholder="Select top N"
+                        value={selectTopN}
+                        onChange={e => setSelectTopN(e.target.value)}
+                        className="border border-gray-300 rounded px-2 py-1 text-sm w-28 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        min="1"
+                      />
+                      <button
+                        onClick={handleSelectTopN}
+                        className="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-2 py-1 rounded border border-gray-300"
+                      >
+                        Select
+                      </button>
+                    </div>
+
+                    <button
+                      onClick={exportToCSV}
+                      className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded text-sm font-bold shadow-sm transition-colors whitespace-nowrap"
+                    >
+                      Export CSV
+                    </button>
+                    <select
+                      className="border border-gray-300 rounded px-3 py-2 text-sm max-w-[150px]"
+                      value={statusFilter}
+                      onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
+                    >
+                      <option value="">All Statuses</option>
+                      {activeTab === 'internship' ? (
+                        <>
+                          <option value="pending">Pending</option>
+                          <option value="approved">Approved</option>
+                          <option value="rejected">Rejected</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="registered">Registered</option>
+                          <option value="fee-pending">Fee Pending</option>
+                          <option value="fee-paid">Fee Paid</option>
+                          <option value="admit-card-issued">Admit Card Issued</option>
+                          <option value="rejected">Rejected</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  {applicants.length > 0 && selectedIds.length === applicants.length && !selectAllPages && (
+                    <div className="bg-blue-50 border-b border-blue-200 text-blue-800 text-sm px-4 py-2 text-center">
+                      All {selectedIds.length} candidates on this page are selected.{' '}
+                      <button
+                        className="font-bold underline hover:text-blue-900"
+                        onClick={() => setSelectAllPages(true)}
+                      >
+                        Select all candidates matching current filter
+                      </button>
+                    </div>
+                  )}
+                  {selectAllPages && (
+                    <div className="bg-yellow-50 border-b border-yellow-300 text-yellow-800 text-sm px-4 py-2 text-center font-semibold">
+                      ⚠️ ALL candidates matching current filter are selected.{' '}
+                      <button
+                        className="underline hover:text-yellow-900"
+                        onClick={() => { setSelectAllPages(false); setSelectedIds([]); }}
+                      >
+                        Clear selection
+                      </button>
+                    </div>
+                  )}
+                  {loading ? (
+                    <div className="p-12 flex justify-center"><Spinner size="lg" color="navy" /></div>
+                  ) : applicants.length === 0 ? (
+                    <div className="p-12 text-center text-gray-500">No applicants found matching your criteria.</div>
+                  ) : (
+                    <table className="w-full text-left border-collapse min-w-[1300px]">
+                      <thead>
+                        <tr className="bg-gray-50 border-b border-gray-200 text-xs uppercase text-gray-500 font-semibold tracking-wider">
+                          <th className="p-4 w-10">
+                            <input
+                              type="checkbox"
+                              className="w-4 h-4 text-blue-600 rounded cursor-pointer"
+                              checked={applicants.length > 0 && selectedIds.length === applicants.length}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedIds(applicants.map(app => app._id));
+                                } else {
+                                  setSelectedIds([]);
+                                  setSelectAllPages(false);
+                                }
+                              }}
+                            />
+                          </th>
+                          {activeTab !== 'internship' && <th className="p-4 whitespace-nowrap">Reg ID</th>}
+                          <th className="p-4 whitespace-nowrap">Candidate Name</th>
+                          <th className="p-4 whitespace-nowrap">Mobile</th>
+                          <th className="p-4 whitespace-nowrap">Email</th>
+                          {activeTab === 'internship' && <th className="p-4 whitespace-nowrap">Technology</th>}
+                          {activeTab !== 'internship' && (
+                            <>
+                              <th className="p-4 whitespace-nowrap">Pref City 1</th>
+                              <th className="p-4 whitespace-nowrap">Pref City 2</th>
+                              <th className="p-4 whitespace-nowrap">Pref City 3</th>
+                            </>
+                          )}
+                          <th className="p-4 whitespace-nowrap">Date</th>
+                          {/* Sticky Columns headers */}
+                          <th className="p-4 sticky right-[140px] bg-gray-50 z-20 w-[120px] border-l border-gray-200 drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">Status</th>
+                          <th className="p-4 text-center sticky right-0 bg-gray-50 z-20 w-[140px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="text-sm">
+                        {applicants.map(app => (
+                          <tr key={app._id} className="border-b border-gray-100 group transition-colors hover:bg-blue-50">
+                            <td className="p-4">
+                              <input
+                                type="checkbox"
+                                className="w-4 h-4 text-blue-600 rounded cursor-pointer"
+                                checked={selectedIds.includes(app._id)}
+                                onChange={(e) => {
+                                  if (e.target.checked) setSelectedIds([...selectedIds, app._id]);
+                                  else setSelectedIds(selectedIds.filter(id => id !== app._id));
+                                }}
+                              />
+                            </td>
+                            {activeTab !== 'internship' && (
+                              <td className="p-4 font-mono font-bold text-blue-800">
+                                {app.registrationId}
+                              </td>
+                            )}
+                            <td className="p-4 font-medium">{app.firstName} {app.lastName}</td>
+                            <td className="p-4 text-gray-800">{app.mobile}</td>
+                            <td className="p-4 text-gray-500">{app.email}</td>
+                            {activeTab === 'internship' && (
+                              <td className="p-4 text-gray-700 text-sm whitespace-nowrap">{app.technology || '—'}</td>
+                            )}
+                            {activeTab !== 'internship' && (
                               <>
-                                <button 
-                                  onClick={() => handleStatusChange(app._id, activeTab === 'internship' ? 'approved' : 'fee-paid')}
-                                  className="bg-green-100 text-green-700 hover:bg-green-200 px-3 py-1 rounded text-xs font-bold transition-colors"
-                                >
-                                  Approve
-                                </button>
-                                <button 
-                                  onClick={() => handleStatusChange(app._id, 'rejected')}
-                                  className="bg-red-100 text-red-700 hover:bg-red-200 px-3 py-1 rounded text-xs font-bold transition-colors"
-                                >
-                                  Reject
-                                </button>
+                                <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity1 || '—'}</td>
+                                <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity2 || '—'}</td>
+                                <td className="p-4 text-gray-700 whitespace-nowrap">{app.examCity3 || '—'}</td>
                               </>
                             )}
+                            <td className="p-4 text-gray-600 whitespace-nowrap">{new Date(app.createdAt).toLocaleDateString()}</td>
 
-                            <button 
-                              onClick={() => handleDelete(app._id)}
-                              className="bg-gray-100 text-gray-700 hover:bg-red-100 hover:text-red-700 p-2 rounded transition-colors"
-                              title="Delete Item"
-                            >
-                              🗑️
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
+                            {/* Sticky Cells - ensure background hides scrolled content */}
+                            <td className="p-4 sticky right-[140px] bg-white group-hover:bg-blue-50 z-10 border-l border-gray-100 transition-colors w-[120px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">
+                              <span className={`px-2 py-1 text-[10px] sm:text-xs font-bold uppercase rounded block text-center ${app.status === 'approved' || app.status === 'fee-paid' ? 'bg-green-100 text-green-800' :
+                                  app.status === 'rejected' ? 'bg-red-100 text-red-800' :
+                                    'bg-yellow-100 text-yellow-800'
+                                }`}>
+                                {app.status}
+                              </span>
+                            </td>
+                            <td className="p-4 text-center sticky right-0 bg-white group-hover:bg-blue-50 z-10 transition-colors w-[140px] drop-shadow-[-4px_0_4px_rgba(0,0,0,0.02)]">
+                              <div className="flex justify-center gap-2">
+                                <button
+                                  onClick={() => handleViewDetails(app._id)}
+                                  className="bg-blue-100 text-blue-700 hover:bg-blue-200 p-2 rounded transition-colors"
+                                  title="View Details"
+                                >
+                                  👁️
+                                </button>
+
+                                {(app.status === 'pending' || app.status === 'fee-pending') && (
+                                  <>
+                                    <button
+                                      onClick={() => handleStatusChange(app._id, activeTab === 'internship' ? 'approved' : 'fee-paid')}
+                                      className="bg-green-100 text-green-700 hover:bg-green-200 px-3 py-1 rounded text-xs font-bold transition-colors"
+                                    >
+                                      Approve
+                                    </button>
+                                    <button
+                                      onClick={() => handleStatusChange(app._id, 'rejected')}
+                                      className="bg-red-100 text-red-700 hover:bg-red-200 px-3 py-1 rounded text-xs font-bold transition-colors"
+                                    >
+                                      Reject
+                                    </button>
+                                  </>
+                                )}
+
+                                <button
+                                  onClick={() => handleDelete(app._id)}
+                                  className="bg-gray-100 text-gray-700 hover:bg-red-100 hover:text-red-700 p-2 rounded transition-colors"
+                                  title="Delete Item"
+                                >
+                                  🗑️
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
 
 
-            
-          </div>
+
+              </div>
             </>
           )}
 
@@ -551,36 +712,36 @@ const AdminDashboard = () => {
               </div>
               <button onClick={() => setShowModal(false)} className="text-gray-400 hover:text-gray-600 text-2xl font-bold">&times;</button>
             </div>
-            
+
             <div className="overflow-y-auto p-8 flex-1 bg-gray-50/30">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                
+
                 {/* Personal Info */}
                 <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
                   <h4 className="text-blue-700 font-bold border-b pb-2 mb-4 uppercase text-xs tracking-wider">Personal Information</h4>
                   <div className="grid grid-cols-2 gap-y-3 text-sm">
                     <span className="text-gray-500">Full Name:</span>
                     <span className="font-semibold text-gray-800">{selectedApplicant.firstName} {selectedApplicant.lastName}</span>
-                    
+
                     <span className="text-gray-500">Father's Name:</span>
                     <span className="font-semibold text-gray-800">{selectedApplicant.fatherName}</span>
-                    
+
                     {selectedApplicant.motherName && (
                       <>
                         <span className="text-gray-500">Mother's Name:</span>
                         <span className="font-semibold text-gray-800">{selectedApplicant.motherName}</span>
                       </>
                     )}
-                    
+
                     <span className="text-gray-500">DOB:</span>
                     <span className="font-semibold text-gray-800">{new Date(selectedApplicant.dob).toLocaleDateString()}</span>
-                    
+
                     <span className="text-gray-500">Category:</span>
                     <span className="font-semibold text-gray-800">{selectedApplicant.category}</span>
-                    
+
                     <span className="text-gray-500">Mobile:</span>
                     <span className="font-semibold text-gray-800">{selectedApplicant.mobile}</span>
-                    
+
                     <span className="text-gray-500">Email:</span>
                     <span className="font-semibold text-gray-800 truncate">{selectedApplicant.email}</span>
                   </div>
@@ -612,7 +773,7 @@ const AdminDashboard = () => {
                         <p className="text-xs text-gray-500 font-bold mb-2 uppercase tracking-wide">Resume</p>
                         {selectedApplicant.resume ? (
                           <a href={`${API_BASE_URL}${selectedApplicant.resume}`} target="_blank" rel="noreferrer"
-                             className="text-blue-600 underline text-sm">
+                            className="text-blue-600 underline text-sm">
                             View Resume PDF
                           </a>
                         ) : (
@@ -657,60 +818,60 @@ const AdminDashboard = () => {
 
                 {/* Status & Edit Window Management */}
                 <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 overflow-x-auto">
-                    <h4 className="text-blue-700 font-bold border-b pb-2 mb-4 uppercase text-xs tracking-wider">Status & Edit Window Mgmt</h4>
-                    
-                    <form onSubmit={handleSaveEditWindow} className="bg-orange-50 p-4 border border-orange-200 rounded">
-                      <p className="text-xs text-orange-800 font-bold mb-3 uppercase tracking-wide border-b border-orange-200 pb-1">Edit Window Controls</p>
-                      
-                      <div className="grid grid-cols-2 gap-4 mb-3">
-                        <div>
-                          <label className="block text-xs text-gray-600 mb-1">Start Date/Time</label>
-                          <input 
-                            name="start"
-                            type="datetime-local" 
-                            defaultValue={selectedApplicant.editWindowStart ? new Date(selectedApplicant.editWindowStart).toISOString().slice(0,16) : ''}
-                            className="w-full text-sm border p-1 rounded" 
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-gray-600 mb-1">End Date/Time</label>
-                          <input 
-                            name="end"
-                            type="datetime-local" 
-                            defaultValue={selectedApplicant.editWindowEnd ? new Date(selectedApplicant.editWindowEnd).toISOString().slice(0,16) : ''}
-                            className="w-full text-sm border p-1 rounded" 
-                          />
-                        </div>
-                      </div>
-                      
-                      <div className="flex items-center gap-2 mb-3">
-                        <input name="locked" type="checkbox" id="lockCheck" defaultChecked={selectedApplicant.isEditLocked} />
-                        <label htmlFor="lockCheck" className="text-sm font-semibold text-red-700">Manually Force Lock (Overrides dates)</label>
-                      </div>
+                  <h4 className="text-blue-700 font-bold border-b pb-2 mb-4 uppercase text-xs tracking-wider">Status & Edit Window Mgmt</h4>
 
-                      <button type="submit" disabled={loading} className="w-full bg-orange-600 text-white font-bold py-1.5 rounded text-sm hover:bg-orange-700">
-                        {loading ? 'Saving...' : 'Save Edit Window Preferences'}
-                      </button>
-                    </form>
+                  <form onSubmit={handleSaveEditWindow} className="bg-orange-50 p-4 border border-orange-200 rounded">
+                    <p className="text-xs text-orange-800 font-bold mb-3 uppercase tracking-wide border-b border-orange-200 pb-1">Edit Window Controls</p>
 
-                    {/* Admit Card Status — exam only */}
-                    {activeTab === 'exam' && (
-                      <div className="mt-6 border-t pt-4">
-                        <p className="text-xs text-gray-500 font-bold mb-2 uppercase tracking-wide">Candidate Admit Card Status</p>
-                        <ul className="text-sm space-y-1">
-                          <li><strong>Roll No:</strong> {selectedApplicant.rollNumber || <span className="text-gray-400 italic">Not generated</span>}</li>
-                          <li><strong>Released:</strong> {selectedApplicant.admitCardReleased ? <span className="text-green-600 font-bold">YES</span> : <span className="text-red-500 font-bold">NO</span>}</li>
-                          <li><strong>PDF Link:</strong> {selectedApplicant.admitCardFile ? <a href={`http://127.0.0.1:5005${selectedApplicant.admitCardFile}`} target="_blank" className="text-blue-600 underline" rel="noreferrer">View PDF</a> : <span className="text-gray-400 italic">Not generated</span>}</li>
-                        </ul>
+                    <div className="grid grid-cols-2 gap-4 mb-3">
+                      <div>
+                        <label className="block text-xs text-gray-600 mb-1">Start Date/Time</label>
+                        <input
+                          name="start"
+                          type="datetime-local"
+                          defaultValue={selectedApplicant.editWindowStart ? new Date(selectedApplicant.editWindowStart).toISOString().slice(0, 16) : ''}
+                          className="w-full text-sm border p-1 rounded"
+                        />
                       </div>
-                    )}
+                      <div>
+                        <label className="block text-xs text-gray-600 mb-1">End Date/Time</label>
+                        <input
+                          name="end"
+                          type="datetime-local"
+                          defaultValue={selectedApplicant.editWindowEnd ? new Date(selectedApplicant.editWindowEnd).toISOString().slice(0, 16) : ''}
+                          className="w-full text-sm border p-1 rounded"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 mb-3">
+                      <input name="locked" type="checkbox" id="lockCheck" defaultChecked={selectedApplicant.isEditLocked} />
+                      <label htmlFor="lockCheck" className="text-sm font-semibold text-red-700">Manually Force Lock (Overrides dates)</label>
+                    </div>
+
+                    <button type="submit" disabled={loading} className="w-full bg-orange-600 text-white font-bold py-1.5 rounded text-sm hover:bg-orange-700">
+                      {loading ? 'Saving...' : 'Save Edit Window Preferences'}
+                    </button>
+                  </form>
+
+                  {/* Admit Card Status — exam only */}
+                  {activeTab === 'exam' && (
+                    <div className="mt-6 border-t pt-4">
+                      <p className="text-xs text-gray-500 font-bold mb-2 uppercase tracking-wide">Candidate Admit Card Status</p>
+                      <ul className="text-sm space-y-1">
+                        <li><strong>Roll No:</strong> {selectedApplicant.rollNumber || <span className="text-gray-400 italic">Not generated</span>}</li>
+                        <li><strong>Released:</strong> {selectedApplicant.admitCardReleased ? <span className="text-green-600 font-bold">YES</span> : <span className="text-red-500 font-bold">NO</span>}</li>
+                        <li><strong>PDF Link:</strong> {selectedApplicant.admitCardFile ? <a href={`http://127.0.0.1:5005${selectedApplicant.admitCardFile}`} target="_blank" className="text-blue-600 underline" rel="noreferrer">View PDF</a> : <span className="text-gray-400 italic">Not generated</span>}</li>
+                      </ul>
+                    </div>
+                  )}
                 </section>
 
               </div>
             </div>
-            
+
             <div className="p-6 bg-gray-50 border-t flex justify-end gap-3">
-              <button 
+              <button
                 onClick={() => setShowModal(false)}
                 className="px-6 py-2 bg-gray-600 text-white rounded-lg font-bold hover:bg-gray-700 transition-colors"
               >
@@ -720,7 +881,7 @@ const AdminDashboard = () => {
           </div>
         </div>
       )}
-      
+
     </div>
   );
 };

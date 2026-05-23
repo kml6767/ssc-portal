@@ -41,6 +41,9 @@ const Step3ExamCenter = () => {
                 type="select" 
                 options={states} 
               />
+              <p className="text-xs text-blue-600 mt-1 font-medium">
+                * Change state to see other cities
+              </p>
             </div>
 
             {/* City Choice 1 */}

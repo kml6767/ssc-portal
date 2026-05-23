@@ -1,11 +1,23 @@
 const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
-// Use memory storage — files are available as req.file.buffer / req.files[field][0].buffer
-// Actual upload to Cloudinary happens in the controller
-const storage = multer.memoryStorage();
+const storage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    const uploadPath = path.join(__dirname, '../uploads');
+    if (!fs.existsSync(uploadPath)) {
+      fs.mkdirSync(uploadPath, { recursive: true });
+    }
+    cb(null, uploadPath);
+  },
+  filename: function (req, file, cb) {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+  }
+});
 
 const fileFilter = (req, file, cb) => {
-  const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/jpg', 'application/pdf', 'text/csv'];
+const allowedMimeTypes = ['image/jpeg', 'image/png', 'image/jpg', 'application/pdf', 'text/csv'];
   if (allowedMimeTypes.includes(file.mimetype) || file.originalname.endsWith('.csv')) {
     cb(null, true);
   } else {
@@ -13,10 +25,14 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
-const upload = multer({
-  storage,
-  fileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-});
+const uploadConfig = {
+  storage: storage,
+  fileFilter: fileFilter,
+  limits: {
+    fileSize: 5 * 1024 * 1024 // 5MB limit
+  }
+};
+
+const upload = multer(uploadConfig);
 
 module.exports = upload;

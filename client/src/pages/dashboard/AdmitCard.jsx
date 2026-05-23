@@ -23,7 +23,7 @@ const AdmitCard = () => {
   if (loading) return <div className="p-12 flex justify-center"><Spinner size="lg" color="navy" /></div>;
   if (!data) return <p className="text-red-500 font-bold p-6">Failed to load Admit Card status.</p>;
 
-  const { admitCardReleased, admitCardFile, rollNumber, allocatedCenter } = data;
+  const { admitCardReleased, admitCardFile, rollNumber, allocatedCenter, aadhaar } = data;
 
   return (
     <div className="animate-fadeIn max-w-4xl mx-auto space-y-6">
@@ -49,6 +49,7 @@ const AdmitCard = () => {
                 ✅ Admit Card Available
               </h3>
               <p className="text-sm text-green-700 mt-1 font-medium">Your Roll Number: <span className="font-mono bg-white px-2 py-0.5 rounded border border-green-200">{rollNumber}</span></p>
+              <p className="text-sm text-green-700 mt-1 font-medium">Aadhaar No.: <span className="font-mono bg-white px-2 py-0.5 rounded border border-green-200">{aadhaar || 'Not provided'}</span></p>
             </div>
             
             {admitCardFile && (

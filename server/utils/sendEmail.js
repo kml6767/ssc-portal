@@ -92,7 +92,7 @@ const admitCardEmailHtml = (name) => `
     <p>Please login to the Starparth Portal to download your Admit Card.</p>
     
     <p style="text-align:center; margin-top: 28px; margin-bottom: 28px;">
-      <a href="${process.env.CLIENT_URL || 'http://localhost:5177'}/login" style="background:#1A2744;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;font-weight:bold;display:inline-block;">Login to Portal</a>
+      <a href="http://localhost:5173/login" style="background:#1A2744;color:#fff;padding:12px 24px;text-decoration:none;border-radius:6px;font-weight:bold;display:inline-block;">Login to Portal</a>
     </p>
 
     <p style="color:#666;font-size:13px;margin-top:24px; border-top: 1px solid #eee; padding-top: 16px;">

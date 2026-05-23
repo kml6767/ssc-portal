@@ -11,6 +11,8 @@ import InternshipDashboard from './pages/InternshipDashboard';
 import AdminLogin from './pages/AdminLogin';
 import AdminDashboard from './pages/AdminDashboard';
 import PhoneAuth from './components/PhoneAuth';
+import CenterAdminLogin from './pages/CenterAdminLogin';
+import CenterAdminDashboard from './pages/CenterAdminDashboard';
 
 function App() {
   return (
@@ -35,6 +37,14 @@ function App() {
       {/* Admin Protected Routes */}
       <Route element={<ProtectedRoute allowedRoles={['admin', 'superadmin']} />}>
         <Route path="/admin/dashboard" element={<AdminDashboard />} />
+      </Route>
+
+      {/* Center Admin Auth */}
+      <Route path="/center-admin" element={<CenterAdminLogin />} />
+
+      {/* Center Admin Protected Routes */}
+      <Route element={<ProtectedRoute allowedRoles={['center-admin']} />}>
+        <Route path="/center-admin/dashboard" element={<CenterAdminDashboard />} />
       </Route>
 
       {/* Fallback */}

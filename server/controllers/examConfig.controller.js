@@ -9,9 +9,6 @@ const { sendEmail, admitCardEmailHtml } = require('../utils/sendEmail');
 const PDFDocument = require('pdfkit');
 const ExcelJS = require('exceljs');
 const archiver = require('archiver');
-const https = require('https');
-const { Readable } = require('stream');
-const { uploadBuffer, deleteFromCloudinary } = require('../utils/cloudinary');
 
 const getModel = (type) => type === 'exam' ? ExamUser : InternshipUser;
 
@@ -20,7 +17,7 @@ exports.getConfig = async (req, res, next) => {
     const { type } = req.params;
     let config = await ExamConfig.findOne({ portalType: type });
     if (!config) {
-      config = await ExamConfig.create({ portalType: type, examName: 'Not Set', examDate: new Date(), shifts: [] });
+      config = await ExamConfig.create({ portalType: type, examName: 'Not Set', shifts: [] });
     }
     res.json({ success: true, data: config });
   } catch (err) { next(err); }
@@ -33,7 +30,7 @@ exports.updateConfig = async (req, res, next) => {
     let config = await ExamConfig.findOne({ portalType: type });
     if (!config) config = new ExamConfig({ portalType: type });
     config.examName = examName;
-    config.examDate = new Date(examDate);
+    if (examDate) config.examDate = new Date(examDate);
     config.shifts = shifts;
     await config.save();
     res.json({ success: true, data: config, message: 'Configuration saved successfully' });
@@ -53,50 +50,108 @@ exports.uploadCentersCSV = async (req, res, next) => {
     const { type } = req.params;
     if (!req.file) return res.status(400).json({ success: false, message: 'Please upload a CSV file' });
     const results = [];
-    const csvReadable = new Readable();
-    csvReadable.push(req.file.buffer);
-    csvReadable.push(null);
-    csvReadable
+    fs.createReadStream(req.file.path)
       .pipe(csv())
       .on('data', (data) => results.push(data))
       .on('end', async () => {
         try {
           if (results.length === 0) return res.status(400).json({ success: false, message: 'CSV file is empty.' });
+          
           const firstRow = results[0];
+          
+          // Create a case-insensitive column mapping
+          const columnMapping = {};
           const requiredCols = ['Centre Code', 'Exam Centre Name', 'Full Address', 'City', 'Centre Max Capacity Without Buffer'];
-          const missingCols = requiredCols.filter(col => !(col in firstRow));
+          const optionalCols = ['Land Mark', 'Pin Code', 'State', 'Google URL'];
+          const allExpectedCols = [...requiredCols, ...optionalCols];
+          
+          // Map actual CSV headers to expected headers (case-insensitive)
+          for (const actualHeader of Object.keys(firstRow)) {
+            const lowerActual = actualHeader.toLowerCase().trim();
+            const matched = allExpectedCols.find(expected => expected.toLowerCase() === lowerActual);
+            if (matched) {
+              columnMapping[matched] = actualHeader;
+            }
+          }
+          
+          // Check if all required columns are present (after case-insensitive mapping)
+          const missingCols = requiredCols.filter(col => !(col in columnMapping));
           if (missingCols.length > 0) {
-            return res.status(400).json({ success: false, message: `Invalid CSV format. Missing columns: ${missingCols.join(', ')}` });
+            fs.unlinkSync(req.file.path);
+            return res.status(400).json({ 
+              success: false, 
+              message: `Invalid CSV format. Missing required columns: ${missingCols.join(', ')}. ` + 
+                       `Please use the template which has all required column names.` 
+            });
           }
 
           // Pre-flight check: validate duplicate center codes in CSV
-          const codesInCsv = results.map(row => row['Centre Code']).filter(Boolean);
+          const centreCodeCol = columnMapping['Centre Code'];
+          const codesInCsv = results.map(row => row[centreCodeCol]).filter(Boolean);
           const duplicates = codesInCsv.filter((item, index) => codesInCsv.indexOf(item) !== index);
           if (duplicates.length > 0) {
             fs.unlinkSync(req.file.path);
             const uniqueDupes = [...new Set(duplicates)].join(', ');
             return res.status(400).json({ success: false, message: `CSV validation failed: Duplicate Centre Codes found (${uniqueDupes}). Every center must have a unique Centre Code.` });
           }
+          
           const formattedCenters = results
-            .filter(row => row['Exam Centre Name'])
+            .filter(row => row[columnMapping['Exam Centre Name']])
             .map(row => ({
               portalType: type,
-              centerName: row['Exam Centre Name'],
-              centerCode: row['Centre Code'],
-              city: row['City'],
-              address: row['Full Address'],
-              landmark: row['Land Mark'] || '',
-              pincode: row['Pin Code'] || '',
-              state: row['State'] || '',
-              googleUrl: row['Google URL'] || '',
-              capacity: parseInt(row['Centre Max Capacity Without Buffer'], 10) || 0,
+              centerName: row[columnMapping['Exam Centre Name']],
+              centerCode: row[columnMapping['Centre Code']],
+              city: row[columnMapping['City']],
+              address: row[columnMapping['Full Address']],
+              landmark: row[columnMapping['Land Mark']] || '',
+              pincode: row[columnMapping['Pin Code']] || '',
+              state: row[columnMapping['State']] || '',
+              googleUrl: row[columnMapping['Google URL']] || '',
+              capacity: parseInt(row[columnMapping['Centre Max Capacity Without Buffer']], 10) || 0,
               allocatedCount: 0
             }));
           await ExamCenter.deleteMany({ portalType: type });
+          
+          // CRITICAL FIX: If replacing centers entirely, we MUST clear old candidate allocations 
+          // to prevent them pointing to deleted Center ObjectIDs and risking duplicate roll numbers.
+          const Model = type === 'exam' ? ExamUser : InternshipUser;
+          await Model.collection.updateMany(
+            {},
+            { $unset: { rollNumber: "", allocatedCenter: "", allocatedShift: "", admitCardFile: "", examDate: "" } }
+          );
+
           await ExamCenter.insertMany(formattedCenters);
+          fs.unlinkSync(req.file.path);
           res.json({ success: true, message: `${formattedCenters.length} centers uploaded successfully` });
         } catch (dbErr) { next(dbErr); }
       });
+  } catch (err) { next(err); }
+};
+
+exports.updateCenter = async (req, res, next) => {
+  try {
+    const { type, centerId } = req.params;
+    const { centerName, city, capacity, address, landmark, pincode, state, googleUrl } = req.body;
+    
+    const center = await ExamCenter.findByIdAndUpdate(
+      centerId,
+      { centerName, city, capacity, address, landmark, pincode, state, googleUrl },
+      { new: true }
+    );
+    
+    if (!center) return res.status(404).json({ success: false, message: 'Center not found' });
+    res.json({ success: true, data: center, message: 'Center updated successfully' });
+  } catch (err) { next(err); }
+};
+
+exports.deleteCenter = async (req, res, next) => {
+  try {
+    const { type, centerId } = req.params;
+    
+    const center = await ExamCenter.findByIdAndDelete(centerId);
+    if (!center) return res.status(404).json({ success: false, message: 'Center not found' });
+    
+    res.json({ success: true, message: 'Center deleted successfully' });
   } catch (err) { next(err); }
 };
 
@@ -138,7 +193,7 @@ const shuffle = (arr) => {
   return arr;
 };
 
-// ── ALLOCATE CENTERS (rewritten) ─────────────────────────────────────────────
+// ── ALLOCATE CENTERS (multi-day support) ─────────────────────────────────────
 exports.allocateCenters = async (req, res, next) => {
   try {
     const { type } = req.params;
@@ -161,34 +216,50 @@ exports.allocateCenters = async (req, res, next) => {
     if (candidates.length === 0)
       return res.json({ success: true, message: 'No pending candidates found for allocation.', allocatedCount: 0, unallocatedCount: 0, unallocatedCandidates: [] });
 
-    // 4. Build roll-number prefix parts
-    const examDate = config.examDate ? new Date(config.examDate) : new Date();
-    const yy = String(examDate.getFullYear()).slice(-2);
-    const mm = String(examDate.getMonth() + 1).padStart(2, '0');
     const examInitials = getExamInitials(config.examName);
 
-    // 5. Build cityMap: normalized city -> shuffled array of centers
+    // 4. Build cityMap: normalized city -> shuffled array of centers
     const cityMap = {};
+    const uniqueCities = new Set();
     for (const center of centers) {
       const cityKey = (center.city || '').toLowerCase().trim();
       if (!cityMap[cityKey]) cityMap[cityKey] = [];
       cityMap[cityKey].push(center);
+      if (cityKey) uniqueCities.add(cityKey);
     }
     for (const key of Object.keys(cityMap)) {
       shuffle(cityMap[key]);
     }
+    const allowOverbook = true;
 
-    // 6. Build in-memory tracker: centerIdStr -> shiftName -> currentCount
-    const tracker = {};
+    // 5. Build in-memory globalTracker: centerIdStr -> slotKey -> currentCount
+    // slotKey = "YYYY-MM-DD|ShiftName"  (composite key for multi-day support)
+    const globalTracker = {};
     for (const center of centers) {
       const cid = center._id.toString();
-      tracker[cid] = {};
+      globalTracker[cid] = {};
       for (const shift of config.shifts) {
+        const dateKey = shift.date ? new Date(shift.date).toISOString().split('T')[0] : 'unknown';
+        const slotKey = `${dateKey}|${shift.shiftName}`;
         const existing = center.shiftWiseCount instanceof Map
-          ? (center.shiftWiseCount.get(shift.shiftName) || 0)
-          : (center.shiftWiseCount?.[shift.shiftName] || 0);
-        tracker[cid][shift.shiftName] = existing;
+          ? (center.shiftWiseCount.get(slotKey) || 0)
+          : (center.shiftWiseCount?.[slotKey] || 0);
+        globalTracker[cid][slotKey] = existing;
       }
+    }
+
+    const trackedCount = Object.values(globalTracker).reduce((sum, centerSlots) => 
+      sum + Object.values(centerSlots).reduce((a, b) => a + b, 0), 0);
+    
+    // Explicitly use the right model for rollNumber checking
+    const targetModel = type === 'exam' ? ExamUser : InternshipUser;
+    const candidatesWithRollNo = await targetModel.countDocuments({ rollNumber: { $exists: true } });
+
+    if (candidatesWithRollNo > trackedCount) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Inconsistent Data Detected: The database contains candidates with assigned roll numbers, but center capacities do not reflect them. This usually happens if you manipulated candidates directly or if tracking was reset. To fix the issue and prevent collisions, please click "Reallocate (Reset All)" first.'
+      });
     }
 
     // Quick center lookup: centerId -> center object
@@ -197,45 +268,73 @@ exports.allocateCenters = async (req, res, next) => {
       centerById[center._id.toString()] = center;
     }
 
-    // 7. Build seqMap: "stateCode-shiftName" -> last used sequence number
+    // 6. Build seqMap: "prefix" -> last used sequence number
     const seqMap = {};
     for (const center of centers) {
       const cid = center._id.toString();
       const stateCode = getStateCode(center.state);
       for (const shift of config.shifts) {
-        const existing = tracker[cid][shift.shiftName];
-        const seqKey = `${stateCode}-${shift.shiftName}`;
-        if (!seqMap[seqKey]) seqMap[seqKey] = 1000;
-        seqMap[seqKey] += existing;
+        const dateKey = shift.date ? new Date(shift.date).toISOString().split('T')[0] : 'unknown';
+        const slotKey = `${dateKey}|${shift.shiftName}`;
+        const existing = globalTracker[cid][slotKey] || 0;
+        
+        // Calculate prefix to group counters by exact prefix rather than date
+        const shiftDate = new Date(shift.date);
+        const shiftYY = String(shiftDate.getFullYear()).slice(-2);
+        const shiftMM = String(shiftDate.getMonth() + 1).padStart(2, '0');
+        const shiftCode = getShiftCode(shift.shiftName);
+        const prefix = `${stateCode}${shiftYY}${shiftMM}${examInitials}${shiftCode}`;
+
+        if (!seqMap[prefix]) seqMap[prefix] = 1000;
+        seqMap[prefix] += existing;
       }
     }
 
-    // 8. Shuffle candidates randomly
+    // 7. Shuffle candidates randomly — done ONCE before day-sequential loop
     shuffle(candidates);
 
+    // 8. Sort shifts by date ascending, then group by date into dayGroups
+    const sortedShifts = [...config.shifts].sort((a, b) => new Date(a.date) - new Date(b.date));
+    const dayGroups = [];
+    const seenDates = {};
+    for (const shift of sortedShifts) {
+      const dateKey = new Date(shift.date).toISOString().split('T')[0];
+      if (!seenDates[dateKey]) {
+        seenDates[dateKey] = true;
+        dayGroups.push({ dateKey, shifts: [] });
+      }
+      dayGroups[dayGroups.length - 1].shifts.push(shift);
+    }
+
     // 9. Allocation data structures
-    // Map keyed by candidate _id string — allows swap phase to overwrite entries
     const candidateBulkOpsMap = new Map();
     const centerDelta = {};
-    const unallocatedList = [];
-    // allocatedInCity: normalizedCity -> [{ candidateId, candidate, centerId, shiftName }]
+    // allocatedInCity: normalizedCity -> [{ candidateId, candidate, centerId, slotKey }]
     const allocatedInCity = {};
 
-    // ── Helper: assign a candidate to a center+shift, update all state ────────
-    const assignCandidate = (candidate, center, shift) => {
+    // ── Helper: assign a candidate to a center+shift, update all state ────────────
+    const assignCandidate = (candidate, center, shift, currentDayTracker) => {
       const cid = center._id.toString();
       const stateCode = getStateCode(center.state);
-      const seqKey = `${stateCode}-${shift.shiftName}`;
-      const seqNum = seqMap[seqKey] + 1;
-      seqMap[seqKey] = seqNum;
-
+      const dateKey = shift.date ? new Date(shift.date).toISOString().split('T')[0] : 'unknown';
+      const slotKey = `${dateKey}|${shift.shiftName}`;
+      
+      // Compute the exact prefix
+      const shiftDate = new Date(shift.date);
+      const shiftYY = String(shiftDate.getFullYear()).slice(-2);
+      const shiftMM = String(shiftDate.getMonth() + 1).padStart(2, '0');
       const shiftCode = getShiftCode(shift.shiftName);
-      const rollNo = `${stateCode}${yy}${mm}${examInitials}${shiftCode}${seqNum}`;
+      const prefix = `${stateCode}${shiftYY}${shiftMM}${examInitials}${shiftCode}`;
+      
+      const seqNum = seqMap[prefix] + 1;
+      seqMap[prefix] = seqNum;
+      const rollNo = `${prefix}${seqNum}`;
 
-      tracker[cid][shift.shiftName] += 1;
+      globalTracker[cid][slotKey] += 1;
+      currentDayTracker[cid][slotKey] += 1;
 
       if (!centerDelta[cid]) centerDelta[cid] = {};
-      centerDelta[cid][shift.shiftName] = (centerDelta[cid][shift.shiftName] || 0) + 1;
+      centerDelta[cid][slotKey] = (centerDelta[cid][slotKey] || 0) + 1;
 
       candidateBulkOpsMap.set(candidate._id.toString(), {
         updateOne: {
@@ -248,7 +347,7 @@ exports.allocateCenters = async (req, res, next) => {
                 reportingTime: shift.reportingTime,
                 examStartTime: shift.examStartTime
               },
-              examDate: config.examDate,
+              examDate: shift.date,  // use the shift's own date, not config.examDate
               rollNumber: rollNo
             }
           }
@@ -261,157 +360,214 @@ exports.allocateCenters = async (req, res, next) => {
         candidateId: candidate._id.toString(),
         candidate,
         centerId: cid,
-        shiftName: shift.shiftName
+        slotKey
       });
     };
 
-    // ── Helper: free a candidate's current seat (used only during swaps) ──────
-    const unassignCandidate = (candidateId, oldCenterId, oldShiftName, oldCityKey) => {
-      tracker[oldCenterId][oldShiftName] -= 1;
-      if (centerDelta[oldCenterId]?.[oldShiftName]) {
-        centerDelta[oldCenterId][oldShiftName] -= 1;
+    // ── Helper: free a candidate's current seat (used only during swaps) ────────
+    const unassignCandidate = (candidateId, oldCenterId, oldSlotKey, oldCityKey, currentDayTracker) => {
+      globalTracker[oldCenterId][oldSlotKey] -= 1;
+      currentDayTracker[oldCenterId][oldSlotKey] -= 1;
+      if (centerDelta[oldCenterId]?.[oldSlotKey]) {
+        centerDelta[oldCenterId][oldSlotKey] -= 1;
       }
       if (allocatedInCity[oldCityKey]) {
         allocatedInCity[oldCityKey] = allocatedInCity[oldCityKey].filter(
-          e => !(e.candidateId === candidateId && e.centerId === oldCenterId && e.shiftName === oldShiftName)
+          e => !(e.candidateId === candidateId && e.centerId === oldCenterId && e.slotKey === oldSlotKey)
         );
       }
-      // candidateBulkOpsMap entry stays stale — will be overwritten by next assignCandidate
+      // candidateBulkOpsMap entry stays stale -- will be overwritten by next assignCandidate
     };
 
-    // 10. Initial allocation loop
-    for (const candidate of candidates) {
-      const prefs = [candidate.examCity1, candidate.examCity2, candidate.examCity3]
-        .map(c => (c || '').toLowerCase().trim())
-        .filter(Boolean);
+    // 10. Day-sequential allocation: run full algorithm day by day
+    let remainingCandidates = candidates;
 
-      let assigned = false;
+    for (const day of dayGroups) {
+      if (remainingCandidates.length === 0) break;
 
-      prefLoop:
-      for (const pref of prefs) {
-        const centersInCity = cityMap[pref];
-        if (!centersInCity || centersInCity.length === 0) continue;
-
-        for (const center of centersInCity) {
-          const cid = center._id.toString();
-          for (const shift of config.shifts) {
-            if (tracker[cid][shift.shiftName] < center.capacity) {
-              assignCandidate(candidate, center, shift);
-              assigned = true;
-              break prefLoop;
-            }
-          }
+      const dayShifts = day.shifts;
+      
+      // ⚠️ CRITICAL: Build a FRESH tracker using ONLY this day's shifts.
+      // Day 2 has NO knowledge of Day 3 shifts. Each day is completely independent.
+      const dayTracker = {};
+      for (const center of centers) {
+        const cid = center._id.toString();
+        dayTracker[cid] = {};
+        for (const shift of dayShifts) {
+          const slotKey = `${day.dateKey}|${shift.shiftName}`;
+          dayTracker[cid][slotKey] = globalTracker[cid][slotKey];
         }
       }
 
-      if (!assigned) unallocatedList.push(candidate);
-    }
+      const stillUnallocatedForDay = [];
 
-    // ── 11. SWAP OPTIMIZATION PHASE ─────────────────────────────────────────
-    if (unallocatedList.length > 0) {
-      const MAX_PASSES = 10;
-      let pass = 0;
+      // ── Main allocation loop for this day ────────────────────────────────
+      for (const candidate of remainingCandidates) {
+        const prefs = [candidate.examCity1, candidate.examCity2, candidate.examCity3]
+          .map(c => (c || '').toLowerCase().trim())
+          .filter(Boolean);
 
-      while (pass < MAX_PASSES) {
-        pass++;
-        let swapHappened = false;
-        const stillUnallocated = [];
+        let assigned = false;
 
-        for (const U of unallocatedList) {
-          const uPrefs = [U.examCity1, U.examCity2, U.examCity3]
-            .map(c => (c || '').toLowerCase().trim())
-            .filter(Boolean);
+        prefLoop:
+        for (const pref of prefs) {
+          const centersInCity = cityMap[pref];
+          if (!centersInCity || centersInCity.length === 0) continue;
 
-          let uAssigned = false;
+          for (const center of centersInCity) {
+            const cid = center._id.toString();
+            for (const shift of dayShifts) {
+              const dk = new Date(shift.date).toISOString().split('T')[0];
+              const sk = `${dk}|${shift.shiftName}`;
+              if (allowOverbook || dayTracker[cid][sk] < center.capacity) {
+                assignCandidate(candidate, center, shift, dayTracker);
+                assigned = true;
+                break prefLoop;
+              }
+            }
+          }
+        }
 
-          outerLoop:
-          for (const preferredCity of uPrefs) {
-            const centersInCity = cityMap[preferredCity];
-            if (!centersInCity || centersInCity.length === 0) continue;
-
-            // Step A: Direct seat available in preferred city?
+        if (!assigned) {
+          fallbackLoop:
+          for (const centersInCity of Object.values(cityMap)) {
             for (const center of centersInCity) {
               const cid = center._id.toString();
-              for (const shift of config.shifts) {
-                if (tracker[cid][shift.shiftName] < center.capacity) {
-                  assignCandidate(U, center, shift);
-                  uAssigned = true;
-                  swapHappened = true;
-                  break outerLoop;
+              for (const shift of dayShifts) {
+                const dk = new Date(shift.date).toISOString().split('T')[0];
+                const sk = `${dk}|${shift.shiftName}`;
+                if (allowOverbook || dayTracker[cid][sk] < center.capacity) {
+                  assignCandidate(candidate, center, shift, dayTracker);
+                  assigned = true;
+                  break fallbackLoop;
                 }
               }
             }
+          }
+        }
 
-            // Step B: City full — try swap with an allocated candidate C
-            const allocatedHere = allocatedInCity[preferredCity] || [];
+        if (!assigned) stillUnallocatedForDay.push(candidate);
+      }
 
-            for (const entry of allocatedHere) {
-              const C = entry.candidate;
-              const cCenterId = entry.centerId;
-              const cShiftName = entry.shiftName;
-              const cCenter = centerById[cCenterId];
+      // ── Swap optimization phase for this day ─────────────────────────────
+      const dayUnallocated = [...stillUnallocatedForDay];
+      if (dayUnallocated.length > 0) {
+        const MAX_PASSES = 10;
+        let pass = 0;
 
-              // C's remaining prefs, excluding the current (full) city
-              const cRemainingPrefs = [C.examCity2, C.examCity3]
-                .map(c => (c || '').toLowerCase().trim())
-                .filter(Boolean)
-                .filter(city => city !== preferredCity);
+        while (pass < MAX_PASSES) {
+          pass++;
+          let swapHappened = false;
+          const stillUnallocated = [];
 
-              for (const altCity of cRemainingPrefs) {
-                const altCenters = cityMap[altCity];
-                if (!altCenters || altCenters.length === 0) continue;
+          for (const U of dayUnallocated) {
+            const uPrefs = [U.examCity1, U.examCity2, U.examCity3]
+              .map(c => (c || '').toLowerCase().trim())
+              .filter(Boolean);
 
-                for (const altCenter of altCenters) {
-                  const altCid = altCenter._id.toString();
-                  for (const altShift of config.shifts) {
-                    if (tracker[altCid][altShift.shiftName] < altCenter.capacity) {
-                      // ── SWAP ──────────────────────────────────────────────
-                      // 1. Free C's current seat in preferredCity
-                      unassignCandidate(C._id.toString(), cCenterId, cShiftName, preferredCity);
+            let uAssigned = false;
 
-                      // 2. Move C to the alt city seat
-                      assignCandidate(C, altCenter, altShift);
+            outerLoop:
+            for (const preferredCity of uPrefs) {
+              const centersInCity = cityMap[preferredCity];
+              if (!centersInCity || centersInCity.length === 0) continue;
 
-                      // 3. Place U in C's former seat (now free)
-                      const oldShiftObj = config.shifts.find(s => s.shiftName === cShiftName);
-                      assignCandidate(U, cCenter, oldShiftObj);
+              // Step A: Direct seat available in preferred city (this day)?
+              for (const center of centersInCity) {
+                const cid = center._id.toString();
+                for (const shift of dayShifts) {
+                  const dk = new Date(shift.date).toISOString().split('T')[0];
+                  const sk = `${dk}|${shift.shiftName}`;
+                  if (allowOverbook || dayTracker[cid][sk] < center.capacity) {
+                    assignCandidate(U, center, shift, dayTracker);
+                    uAssigned = true;
+                    swapHappened = true;
+                    break outerLoop;
+                  }
+                }
+              }
 
-                      uAssigned = true;
-                      swapHappened = true;
-                      break outerLoop;
+              // Step B: City full -- try swap with an allocated candidate C
+              const allocatedHere = allocatedInCity[preferredCity] || [];
+
+              for (const entry of allocatedHere) {
+                const C = entry.candidate;
+                const cCenterId = entry.centerId;
+                const cSlotKey = entry.slotKey;
+                const cShiftName = cSlotKey.split('|')[1];
+                const cCenter = centerById[cCenterId];
+
+                // C's remaining prefs, excluding the current (full) city
+                const cRemainingPrefs = [C.examCity2, C.examCity3]
+                  .map(c => (c || '').toLowerCase().trim())
+                  .filter(Boolean)
+                  .filter(city => city !== preferredCity);
+
+                for (const altCity of cRemainingPrefs) {
+                  const altCenters = cityMap[altCity];
+                  if (!altCenters || altCenters.length === 0) continue;
+
+                  for (const altCenter of altCenters) {
+                    const altCid = altCenter._id.toString();
+                    for (const altShift of dayShifts) {
+                      const adk = new Date(altShift.date).toISOString().split('T')[0];
+                      const ask = `${adk}|${altShift.shiftName}`;
+                      if (allowOverbook || dayTracker[altCid][ask] < altCenter.capacity) {
+                        // ── SWAP ────────────────────────────────────────────
+                        // 1. Free C's current seat in preferredCity
+                        unassignCandidate(C._id.toString(), cCenterId, cSlotKey, preferredCity, dayTracker);
+
+                        // 2. Move C to the alt city seat
+                        assignCandidate(C, altCenter, altShift, dayTracker);
+
+                        // 3. Place U in C's former seat (now free)
+                        const oldShiftObj = dayShifts.find(s => s.shiftName === cShiftName);
+                        assignCandidate(U, cCenter, oldShiftObj, dayTracker);
+
+                        uAssigned = true;
+                        swapHappened = true;
+                        break outerLoop;
+                      }
                     }
                   }
                 }
               }
             }
+
+            if (!uAssigned) stillUnallocated.push(U);
           }
 
-          if (!uAssigned) stillUnallocated.push(U);
+          dayUnallocated.length = 0;
+          dayUnallocated.push(...stillUnallocated);
+
+          if (!swapHappened || dayUnallocated.length === 0) break;
         }
 
-        unallocatedList.length = 0;
-        unallocatedList.push(...stillUnallocated);
-
-        if (!swapHappened || unallocatedList.length === 0) break;
+        // Candidates still unallocated after this day carry forward to next day
+        remainingCandidates = dayUnallocated;
+      } else {
+        remainingCandidates = [];
       }
     }
-    // ── END SWAP PHASE ───────────────────────────────────────────────────────
 
-    // 12. Bulk-save candidate allocations
+    // Any candidates remaining after all days could not be allocated
+    const unallocatedList = remainingCandidates;
+
+    // 11. Bulk-save candidate allocations
     const candidateBulkOps = Array.from(candidateBulkOpsMap.values());
     if (candidateBulkOps.length > 0) {
       await ExamUser.bulkWrite(candidateBulkOps);
     }
 
-    // 13. Bulk-save center shiftWiseCount + allocatedCount
+    // 12. Bulk-save center shiftWiseCount + allocatedCount (composite slotKey stored in DB)
     if (Object.keys(centerDelta).length > 0) {
       const centerBulkOps = [];
-      for (const [cid, shiftDeltas] of Object.entries(centerDelta)) {
+      for (const [cid, slotDeltas] of Object.entries(centerDelta)) {
         const setDoc = {};
-        for (const shiftName of Object.keys(shiftDeltas)) {
-          setDoc[`shiftWiseCount.${shiftName}`] = tracker[cid][shiftName];
+        for (const slotKey of Object.keys(slotDeltas)) {
+          setDoc[`shiftWiseCount.${slotKey}`] = globalTracker[cid][slotKey];
         }
-        setDoc['allocatedCount'] = Object.values(tracker[cid]).reduce((a, b) => a + b, 0);
+        setDoc['allocatedCount'] = Object.values(globalTracker[cid]).reduce((a, b) => a + b, 0);
         centerBulkOps.push({
           updateOne: {
             filter: { _id: cid },
@@ -422,7 +578,7 @@ exports.allocateCenters = async (req, res, next) => {
       await ExamCenter.bulkWrite(centerBulkOps);
     }
 
-    // 14. Build final response
+    // 13. Build final response
     const unallocatedCandidates = unallocatedList.map(c => ({
       registrationId: c.registrationId,
       firstName: c.firstName,
@@ -439,7 +595,7 @@ exports.allocateCenters = async (req, res, next) => {
 
     let message = `Successfully allocated centers to ${allocatedCount} candidates.`;
     if (unallocatedCount > 0)
-      message += ` ${unallocatedCount} candidate(s) could not be allocated — their preferred cities were all full.`;
+      message += ` ${unallocatedCount} candidate(s) could not be allocated -- their preferred cities were all full.`;
 
     res.json({
       success: true,
@@ -457,14 +613,18 @@ exports.reallocateCenters = async (req, res, next) => {
     const { type } = req.params;
     const Model = getModel(type);
 
-    // Delete PDF admit card files from Cloudinary before clearing DB records
+    // Delete PDF admit card files from disk before clearing DB records
     const candidatesWithFiles = await Model.find(
       { admitCardFile: { $exists: true, $ne: '' } },
       'admitCardFile'
     ).lean();
     for (const candidate of candidatesWithFiles) {
       if (candidate.admitCardFile) {
-        await deleteFromCloudinary(candidate.admitCardFile, 'raw');
+        const absPath = path.join(__dirname, '..', candidate.admitCardFile);
+        if (fs.existsSync(absPath)) {
+          try { fs.unlinkSync(absPath); }
+          catch (e) { console.warn(`Could not delete admit card file: ${absPath}`, e.message); }
+        }
       }
     }
 
@@ -548,14 +708,32 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
     const candidates = await Model.find(query).populate('allocatedCenter');
     if (candidates.length === 0)
       return res.json({ success: true, message: 'No pending admit cards to generate.' });
-    let generatedCount = 0;
-    for (let candidate of candidates) {
-      if (!candidate.allocatedCenter || !candidate.allocatedShift) continue;
-      const fileName = `admitcard_${candidate.rollNumber}`;
-      // ── PAGE 1: Admit Card ─────────────────────────────────────────────────
-      const doc = new PDFDocument({ size: 'A4', margin: 0, autoFirstPage: true });
-      const pdfChunks = [];
-      doc.on('data', chunk => pdfChunks.push(chunk));
+    const admitCardsDir = path.join(__dirname, '..', 'uploads', 'admitcards');
+    if (!fs.existsSync(admitCardsDir)) fs.mkdirSync(admitCardsDir, { recursive: true });
+
+    // Respond immediately to unblock the frontend Request
+    res.status(202).json({ success: true, message: `Task started in the background. Generating PDFs for ${candidates.length} candidates...` });
+
+    // Background job execution
+    (async () => {
+      let generatedCount = 0;
+      for (let candidate of candidates) {
+        if (!candidate.allocatedCenter || !candidate.allocatedShift) continue;
+        const fileName = `admitcard_${candidate.rollNumber}.pdf`;
+        const filePathAbsolute = path.join(admitCardsDir, fileName);
+        const filePathRelative = `/uploads/admitcards/${fileName}`;
+
+        // Phase C: Caching safeguard - Skip if physical file somehow exists despite DB missing it
+        if (fs.existsSync(filePathAbsolute)) {
+           candidate.admitCardFile = filePathRelative;
+           await candidate.save();
+           continue; 
+        }
+
+        // ── PAGE 1: Admit Card ─────────────────────────────────────────────────
+        const doc = new PDFDocument({ size: 'A4', margin: 0, autoFirstPage: true });
+        const writeStream = fs.createWriteStream(filePathAbsolute);
+      doc.pipe(writeStream);
 
       // ── Coordinate constants ───────────────────────────────────────────────
       const lm = 30;   // left margin
@@ -568,6 +746,14 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
       const fmtDate = (d) => {
         const dt = new Date(d);
         return `${String(dt.getDate()).padStart(2,'0')}/${String(dt.getMonth()+1).padStart(2,'0')}/${dt.getFullYear()}`;
+      };
+
+      // ── Helper: normalize dummy-upload email displayed on admit card
+      const normalizeAdmitCardEmail = (email) => {
+        if (!email || typeof email !== 'string') return '';
+        const [local, domain] = email.split('@');
+        if (!domain) return email;
+        return `${local.replace(/\+[a-z0-9]{4}$/, '')}@${domain}`;
       };
 
       // ── Helper: draw a label cell (gray fill) then value text ─────────────
@@ -679,7 +865,7 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
       yPos += rh;
 
       // Row 5: Email ID
-      drawRow(lm, yPos, uw, rh, 'Email ID', candidate.email || '');
+      drawRow(lm, yPos, uw, rh, 'Email ID', normalizeAdmitCardEmail(candidate.email || ''));
       yPos += rh;
 
       // Row 6: Aadhaar | DOB | Gender (three equal sections)
@@ -712,17 +898,12 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
       doc.rect(lm, yPos, pw1, photoH).stroke();
       if (candidate.livePhoto) {
         try {
-          let imgBuf;
-          if (candidate.livePhoto.startsWith('http')) {
-            imgBuf = await new Promise((res, rej) => {
-              https.get(candidate.livePhoto, r => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => res(Buffer.concat(c))); r.on('error', rej); }).on('error', rej);
-            });
+          const lp = path.join(__dirname, '..', candidate.livePhoto);
+          if (fs.existsSync(lp)) {
+            doc.image(lp, lm + (pw1 - 120) / 2, yPos + 5, { fit: [120, 110] });
           } else {
-            const lp = path.join(__dirname, '..', candidate.livePhoto);
-            if (fs.existsSync(lp)) imgBuf = fs.readFileSync(lp);
+            drawPhotoPlaceholder(lm, yPos, pw1, photoH);
           }
-          if (imgBuf) { doc.image(imgBuf, lm + (pw1 - 120) / 2, yPos + 5, { fit: [120, 110] }); }
-          else { drawPhotoPlaceholder(lm, yPos, pw1, photoH); }
         } catch (e) { drawPhotoPlaceholder(lm, yPos, pw1, photoH); }
       } else {
         drawPhotoPlaceholder(lm, yPos, pw1, photoH);
@@ -734,17 +915,12 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
       doc.rect(lm + pw1, yPos, pw2, photoH).stroke();
       if (candidate.photograph) {
         try {
-          let imgBuf;
-          if (candidate.photograph.startsWith('http')) {
-            imgBuf = await new Promise((res, rej) => {
-              https.get(candidate.photograph, r => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => res(Buffer.concat(c))); r.on('error', rej); }).on('error', rej);
-            });
+          const pp = path.join(__dirname, '..', candidate.photograph);
+          if (fs.existsSync(pp)) {
+            doc.image(pp, lm + pw1 + (pw2 - 120) / 2, yPos + 5, { fit: [120, 110] });
           } else {
-            const pp = path.join(__dirname, '..', candidate.photograph);
-            if (fs.existsSync(pp)) imgBuf = fs.readFileSync(pp);
+            drawPhotoPlaceholder(lm + pw1, yPos, pw2, photoH);
           }
-          if (imgBuf) { doc.image(imgBuf, lm + pw1 + (pw2 - 120) / 2, yPos + 5, { fit: [120, 110] }); }
-          else { drawPhotoPlaceholder(lm + pw1, yPos, pw2, photoH); }
         } catch (e) { drawPhotoPlaceholder(lm + pw1, yPos, pw2, photoH); }
       } else {
         drawPhotoPlaceholder(lm + pw1, yPos, pw2, photoH);
@@ -851,9 +1027,9 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
       const sigH = 55;
       const sigColW = Math.floor(uw / 3);
       const sigLabels = [
-        'Signature of IAF Observer with Seal',
+        'Signature of Observer',
         'Signature of Biometric Staff',
-        'Signature of C-DAC Invigilator'
+        'Signature of Invigilator'
       ];
       sigLabels.forEach((lbl, i) => {
         const sx = lm + i * sigColW;
@@ -945,39 +1121,6 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
          .text('10.   If any candidate is not able to complete his/her examination due to technical error or any other reason during his/her shift of examination, he/she is to attempt all the subjects afresh in the new shift allotted to him/her irrespective of subjects he/she has already attempted in the previous shift.', 50, doc.y, { width: 495 });
       doc.moveDown(0.5);
 
-      // Item 11 — multi-part bold+underline
-      doc.font('Helvetica').fontSize(10)
-         .text('11.   Please preserve this ', 50, doc.y, { width: 495, continued: true });
-      doc.font('Helvetica-Bold').fontSize(10)
-         .text('Admit Card', { underline: true, continued: true });
-      doc.font('Helvetica').fontSize(10)
-         .text(' duly stamped/signed by IAF Observer of Exam Centre on the day of exam. The ', { continued: true });
-      doc.font('Helvetica-Bold').fontSize(10)
-         .text('shortlisted', { underline: true, continued: true });
-      doc.font('Helvetica').fontSize(10)
-         .text(' candidates are to bring the same at the time of Phase-II testing at ASC. ', { continued: true });
-      doc.font('Helvetica-Bold').fontSize(10)
-         .text('It is strictly prohibited to do any rough work or write anything anywhere on the admit card.', { underline: true, continued: false });
-      doc.moveDown(0.5);
-
-      // Item 12 — fully bold+underline
-      doc.font('Helvetica-Bold').fontSize(10)
-         .text('12.   Candidates are advised to go through the examination guidelines (as attached).', 50, doc.y, { width: 495, underline: true });
-      doc.moveDown(0.5);
-
-      // Item 13 — partial bold URL
-      doc.font('Helvetica').fontSize(10)
-         .text('13.   Updates relevant to Agniveervayu Selection Test will be uploaded on CASB web portal (', 50, doc.y, { width: 495, continued: true });
-      doc.font('Helvetica-Bold').fontSize(10)
-         .text('https://agnipathvayu.cdac.in', { continued: true });
-      doc.font('Helvetica').fontSize(10)
-         .text('). Candidates are advised to visit the website regularly.', { continued: false });
-      doc.moveDown(0.5);
-
-      // Item 14
-      doc.font('Helvetica').fontSize(10)
-         .text('14.   Candidates suffering from any type of communicable diseases are not permitted to appear in the said exam.', 50, doc.y, { width: 495 });
-
       // ── PAGE 3: Examination Guidelines ────────────────────────────────────
       doc.addPage();
       doc.fillColor('#000000').font('Helvetica-Bold').fontSize(11)
@@ -1033,21 +1176,31 @@ exports.generateBulkAdmitCards = async (req, res, next) => {
         doc.moveDown(0.2);
       });
 
-      // Finalize PDF into buffer, upload to Cloudinary, save URL
-      const pdfBuffer = await new Promise((resolve) => {
-        doc.on('end', () => resolve(Buffer.concat(pdfChunks)));
-        doc.end();
+      doc.end();
+
+      // Wait for the stream to fully finish writing the file to disk
+      await new Promise((resolve, reject) => {
+        writeStream.on('finish', resolve);
+        writeStream.on('error', reject);
       });
-      const cloudUrl = await uploadBuffer(pdfBuffer, 'starparth/admitcards', {
-        resource_type: 'raw',
-        public_id: `starparth/admitcards/${fileName}`,
-        format: 'pdf',
-      });
-      candidate.admitCardFile = cloudUrl;
+
+      candidate.admitCardFile = filePathRelative;
       await candidate.save();
       generatedCount++;
     }
-    res.json({ success: true, message: `Successfully generated ${generatedCount} PDF Admit Cards.` });
+
+    console.log(`[Background Task] Successfully generated ${generatedCount} PDF Admit Cards.`);
+    
+    // Send completion email
+    try {
+      const { sendEmail } = require('../utils/sendEmail');
+      const adminEmail = process.env.ADMIN_EMAIL || 'admin@starparth.com';
+      await sendEmail(adminEmail, 'Admit Card Generation Complete', `The background task has successfully generated ${generatedCount} PDF Admit Cards.`);
+    } catch (emailErr) {
+      console.error('[Background Task] Failed to send completion email:', emailErr);
+    }
+  })();
+  
   } catch (err) { next(err); }
 };
 
@@ -1230,7 +1383,8 @@ exports.generateAttendanceSheet = async (req, res, next) => {
     // ── 2. Derived values ────────────────────────────────────────────────────
     const shiftCode = getShiftCode(shiftName);
     const shiftObj = config.shifts.find(s => s.shiftName === shiftName) || {};
-    const examDateObj = config.examDate ? new Date(config.examDate) : new Date();
+    // Use the shift's own date (multi-day support), fall back to config.examDate for backward compat
+    const examDateObj = shiftObj.date ? new Date(shiftObj.date) : (config.examDate ? new Date(config.examDate) : new Date());
     const examDateFmt = `${String(examDateObj.getDate()).padStart(2, '0')} ${examDateObj.toLocaleString('en-IN', { month: 'short' })}, ${examDateObj.getFullYear()}`;
     const totalCount = candidates.length;
     const totalPages = 1 + Math.ceil(totalCount / 6);

@@ -1,4 +1,4 @@
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const OTP = require('../models/OTP');
 const InternshipUser = require('../models/InternshipUser');
@@ -6,7 +6,6 @@ const ExamUser = require('../models/ExamUser');
 const generateOTP = require('../utils/generateOTP');
 const generateRegId = require('../utils/generateRegId');
 const { sendEmail, otpEmailHtml, welcomeEmailHtml, passwordResetEmailHtml } = require('../utils/sendEmail');
-const { uploadBuffer } = require('../utils/cloudinary');
 
 // ── Helper ─────────────────────────────────────────────────────────────────
 
@@ -180,45 +179,6 @@ exports.registerExamPartial = async (req, res, next) => {
   }
 };
 
-exports.registerExamPartial = async (req, res, next) => {
-  try {
-    const { firstName, lastName, mobile, email, password, registrationId } = req.body;
-
-    const otpRecord = await OTP.findOne({ email, used: true });
-    if (!otpRecord) return res.status(400).json({ success: false, message: 'Email not verified. Please verify your email first.' });
-
-    const existing = await ExamUser.findOne({ $or: [{ email: email.toLowerCase() }, { mobile }, { registrationId }] });
-    if (existing) {
-      return res.status(400).json({ success: false, message: 'User already exists.' });
-    }
-
-    const hashedPw = await bcrypt.hash(password, 12);
-
-    const user = await ExamUser.create({
-      registrationId,
-      firstName,
-      lastName,
-      mobile,
-      email: email.toLowerCase(),
-      emailVerified: true,
-      password: hashedPw,
-      status: 'registered'
-    });
-
-    const token = signToken({ id: user._id, type: 'exam', role: 'candidate' });
-
-    await sendEmail(email, 'Account Created — Starparth Portal', welcomeEmailHtml(`${firstName} ${lastName}`, registrationId, 'Exam'));
-
-    res.status(201).json({ 
-      success: true, 
-      token, 
-      registrationId,
-      message: 'Account created successfully.' 
-    });
-  } catch (err) {
-    next(err);
-  }
-};
 
 exports.registerExam = async (req, res, next) => {
   try {
@@ -257,28 +217,11 @@ exports.registerExam = async (req, res, next) => {
       if (!existing) unique = true;
     }
 
-    // Upload files to Cloudinary
-    const uploadToCloud = async (fieldName) => {
-      if (req.files && req.files[fieldName] && req.files[fieldName][0]) {
-        const file = req.files[fieldName][0];
-        const resourceType = file.mimetype === 'application/pdf' ? 'raw' : 'image';
-        return await uploadBuffer(file.buffer, 'starparth/uploads', { resource_type: resourceType });
-      }
-      return undefined;
+    const getFilePath = (fieldName) => {
+      return req.files && req.files[fieldName] && req.files[fieldName][0] 
+        ? `/uploads/${req.files[fieldName][0].filename}` 
+        : undefined;
     };
-
-    const [
-      photograph, signature, idProofDoc,
-      cert10th, categoryCert, livePhoto, highestQualificationDoc
-    ] = await Promise.all([
-      uploadToCloud('photograph'),
-      uploadToCloud('signature'),
-      uploadToCloud('idProofDoc'),
-      uploadToCloud('cert10th'),
-      uploadToCloud('categoryCert'),
-      uploadToCloud('livePhoto'),
-      uploadToCloud('highestQualificationDoc'),
-    ]);
 
     const updateData = {
       registrationId, firstName, lastName, fatherName, motherName, dob, gender, category, nationality,
@@ -297,13 +240,13 @@ exports.registerExam = async (req, res, next) => {
       idType, idNumber,
 
       password: hashedPw,
-      photograph,
-      signature,
-      idProofDoc,
-      cert10th,
-      categoryCert,
-      livePhoto,
-      highestQualificationDoc,
+      photograph: getFilePath('photograph'),
+      signature: getFilePath('signature'),
+      idProofDoc: getFilePath('idProofDoc'),
+      cert10th: getFilePath('cert10th'),
+      categoryCert: getFilePath('categoryCert'),
+      livePhoto: getFilePath('livePhoto'),
+      highestQualificationDoc: getFilePath('highestQualificationDoc')
     };
 
     const user = await ExamUser.findOneAndUpdate(
@@ -362,46 +305,6 @@ exports.login = async (req, res, next) => {
   }
 };
 
-// ── Forgot / Reset Password ───────────────────────────────────────────────
-
-exports.forgotPassword = async (req, res, next) => {
-  try {
-    const { email, portalType } = req.body;
-    const Model = portalType === 'exam' ? ExamUser : InternshipUser;
-    const user = await Model.findOne({ email });
-    if (!user) return res.status(404).json({ success: false, message: 'No account found with this email' });
-
-    await OTP.deleteMany({ email });
-    const otp = generateOTP();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-    await OTP.create({ email, otp, expiresAt });
-    await sendEmail(email, 'Password Reset OTP — Starparth Portal', passwordResetEmailHtml(otp));
-
-    res.json({ success: true, message: 'Password reset OTP sent to your email' });
-  } catch (err) {
-    next(err);
-  }
-};
-
-exports.resetPassword = async (req, res, next) => {
-  try {
-    const { email, otp, newPassword, portalType } = req.body;
-    const record = await OTP.findOne({ email, used: false });
-    if (!record || record.otp !== otp || record.expiresAt < new Date()) {
-      return res.status(400).json({ success: false, message: 'Invalid or expired OTP' });
-    }
-    record.used = true;
-    await record.save();
-
-    const Model = portalType === 'exam' ? ExamUser : InternshipUser;
-    const hashedPw = await bcrypt.hash(newPassword, 12);
-    await Model.findOneAndUpdate({ email }, { password: hashedPw });
-
-    res.json({ success: true, message: 'Password reset successfully' });
-  } catch (err) {
-    next(err);
-  }
-};
 
 // ── Forgot Password & Reset ───────────────────────────────────────────────
 
@@ -437,15 +340,15 @@ exports.forgotPassword = async (req, res, next) => {
 
 exports.resetPassword = async (req, res, next) => {
   try {
-    const { email, newPassword } = req.body;
-    if (!email || !newPassword) {
-       return res.status(400).json({ success: false, message: 'Email and new password are required' });
+    const { email, newPassword, otp } = req.body;
+    if (!email || !newPassword || !otp) {
+       return res.status(400).json({ success: false, message: 'Email, new password, and OTP are required' });
     }
 
-    // Verify that the OTP was correctly validated by the frontend
-    const otpRecord = await OTP.findOne({ email, used: true });
+    // Strictly verify the OTP string exists and matches a recently used request
+    const otpRecord = await OTP.findOne({ email, otp, used: true });
     if (!otpRecord) {
-       return res.status(400).json({ success: false, message: 'Email not verified or verification expired.' });
+       return res.status(400).json({ success: false, message: 'Invalid OTP or verification expired. Please request a new one.' });
     }
 
     const examUser = await ExamUser.findOne({ email: email.toLowerCase() });
@@ -475,7 +378,7 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     // Cleanup OTP so it cannot be reused to reset password again
-    await OTP.deleteOne({ _id: otpRecord._id });
+    await OTP.deleteMany({ email });
 
     res.json({ success: true, message: 'Password has been reset successfully.' });
   } catch (err) {
